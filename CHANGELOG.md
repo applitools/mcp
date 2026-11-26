@@ -5,6 +5,16 @@ All notable changes to the Applitools Eyes MCP will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.8](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.10.7...js/mcp@0.10.8) (2026-11-26)
+
+
+### Dependencies
+
+* @applitools/core-base bumped to 1.45.0
+  #### Features
+
+  * send the full iOS screen size when a session starts | AD-17923 ([#4461](https://github.com/Applitools-Dev/sdk/issues/4461)) ([8263998](https://github.com/Applitools-Dev/sdk/commit/8263998999241b967f98c168d2f24b08279d50a2))
+
 ## [0.10.7](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.10.6...js/mcp@0.10.7) (2026-11-25)
 
 
