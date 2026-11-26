@@ -5,6 +5,38 @@ All notable changes to the Applitools Eyes MCP will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.7](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.10.6...js/mcp@0.10.7) (2026-11-25)
+
+
+### Bug Fixes
+
+* default review tools to inspect mode when no write key is set | AD-18097 ([#4477](https://github.com/Applitools-Dev/sdk/issues/4477)) ([d012bd2](https://github.com/Applitools-Dev/sdk/commit/d012bd2ec6c7459f60d81af3ebbfaeee8c507cfc))
+
+
+### Dependencies
+
+* @applitools/utils bumped to 1.16.0
+  #### Features
+
+  * stitch iOS full pages without NML from the accessibility tree | AD-16309 ([#4202](https://github.com/Applitools-Dev/sdk/issues/4202)) ([123cbc8](https://github.com/Applitools-Dev/sdk/commit/123cbc85179d3179c5a8400bb3c1b9927561f8d9))
+* @applitools/eyes-results bumped to 0.2.12
+
+* @applitools/logger bumped to 2.3.5
+
+* @applitools/req bumped to 1.11.10
+
+* @applitools/image bumped to 1.3.7
+
+* @applitools/core-base bumped to 1.44.2
+  #### Bug Fixes
+
+  * return the pdf match's session, not the old sync verdict ([#4525](https://github.com/Applitools-Dev/sdk/issues/4525)) ([3f67a03](https://github.com/Applitools-Dev/sdk/commit/3f67a033354b0f436308daec92cd860e4961669d))
+
+
+
+* @applitools/test-server bumped to 1.4.12
+
+
 ## [0.10.6](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.10.5...js/mcp@0.10.6) (2026-11-18)
 
 

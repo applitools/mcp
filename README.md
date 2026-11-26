@@ -154,7 +154,7 @@ Three keys control what the server can do, set as global environment variables, 
 * APPLITOOLS_API_KEY: Used for test execution (unchanged; this is the key you already use to run Eyes visual tests). See [our documentation](https://applitools.com/docs/eyes/getting-started/retrieve-api-key) on retrieving your execution key.
   * Note: The MCP server will look in additional places for this key. See the `eyes_verify_api_key` tool for details.
 * APPLITOOLS_READ_KEY: A read-only key. Required for all Inspection tools, for all Resolution tools, and for Review tools running in either mode.
-* APPLITOOLS_WRITE_KEY: A write-only key. Required for all Resolution tools and for Review tools running in resolve mode (the default).
+* APPLITOOLS_WRITE_KEY: A write-only key. Required for all Resolution tools and for Review tools running in resolve mode. When it is set, Review defaults to resolve mode; without it, Review defaults to inspect mode.
 
 How to get read-only and write-only API keys:
 
@@ -273,7 +273,7 @@ Returns the match regions currently in effect for a step, combining regions defi
 Returns a DOM node's diff history across prior runs, used as evidence that a change is recurring/dynamic content rather than a one-time real change.
 
 ### Review (orchestration)
-Requires APPLITOOLS_READ_KEY always, and additionally APPLITOOLS_WRITE_KEY when running in resolve mode (the default). This is the primary way to use these tools day-to-day: ask your assistant to review a batch, scenario, session, or step, and it drives the full investigation for you.
+Requires APPLITOOLS_READ_KEY always, and additionally APPLITOOLS_WRITE_KEY when running in resolve mode. This is the primary way to use these tools day-to-day: ask your assistant to review a batch, scenario, session, or step, and it drives the full investigation for you.
 
 Supported Eyes SDKs: All
 
@@ -288,8 +288,8 @@ Summarizes and finalizes the investigation at the given scope, deduplicating eve
 
 Two Review modes:
 
-* inspect: read-only. Produces a summary of what changed with no mutation. Good for a first look, or when you want to see findings before deciding what to do.
-* resolve (the default): additionally applies masks for confirmed-dynamic diffs and decides each step's accept/reject/unresolved outcome automatically, as findings come in. Your assistant never has to call the Resolution tools independently to make this happen.
+* inspect (the default when APPLITOOLS_WRITE_KEY is not set): read-only. Produces a summary of what changed with no mutation. Good for a first look, or when you want to see findings before deciding what to do.
+* resolve (the default when APPLITOOLS_WRITE_KEY is set): additionally applies masks for confirmed-dynamic diffs and decides each step's accept/reject/unresolved outcome automatically, as findings come in. Your assistant never has to call the Resolution tools independently to make this happen.
 
 Either mode can be scoped to a whole batch or narrowed to a single scenario, session, or step. A completed inspect-mode review can later be promoted to resolve mode without redoing the investigation; its cached findings are simply replayed through the resolve-mode decision logic. Saving changes to the baseline, or resetting it, is never part of Review itself; ask separately for `eyes_resolve_save` (or `eyes_resolve_reset`), each of which still requires your explicit approval.
 

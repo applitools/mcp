@@ -4621,8 +4621,8 @@ function keySources() {
 
 var name = "@applitools/mcp";
 var mcpName = "io.github.applitools/applitools";
-var mcpRegistryVersion = "1.0.18";
-var version = "0.10.6";
+var mcpRegistryVersion = "1.0.19";
+var version = "0.10.7";
 var description = "Applitools MCP server for AI coding assistants";
 var main = "./dist/index.js";
 var bin = "./dist/index.js";
@@ -6949,6 +6949,10 @@ function getWriteApiKey(urlForAccountHint) {
         note: 'Note: this must be a write-capable key — different from APPLITOOLS_READ_KEY, used by eyes_inspect_* tools.',
     }, urlForAccountHint);
 }
+/** Whether `APPLITOOLS_WRITE_KEY` is configured — decides the review tools' default `mode`. */
+function hasWriteApiKey() {
+    return Boolean(process.env.APPLITOOLS_WRITE_KEY);
+}
 /** Every `eyes_inspect_*` tool's own `ApiKeyProvider` — read access only, never a write key. */
 function readOnlyApiKeyProvider(urlForAccountHint) {
     return new StaticApiKeyProvider({ readKey: getReadApiKey(urlForAccountHint) });
@@ -8168,9 +8172,9 @@ function hasReachedRootScope(level, rootScope) {
     return level === rootScope;
 }
 const MODES = ['inspect', 'resolve'];
-/** `mode`, defaulted to `'resolve'` when the caller omits it — a review is expected to act on what it finds unless told otherwise. */
-function resolveMode(mode) {
-    return mode !== null && mode !== void 0 ? mode : 'resolve';
+/** `mode`, defaulted when the caller omits it to `'resolve'` if a write key is configured, else to `'inspect'` so a read-only setup can still review. */
+function resolveMode(mode, hasWriteKey) {
+    return mode !== null && mode !== void 0 ? mode : (hasWriteKey ? 'resolve' : 'inspect');
 }
 /**
  * The only way to build a `NextCall` — `rootScope` and `mode` are required parameters, not something
@@ -8720,17 +8724,17 @@ const RootScopeShape = zod.z
 const ModeShape = zod.z
     .enum(MODES)
     .optional()
-    .describe('What this investigation is for. "resolve" (the default — used whenever mode is left unspecified, including for ' +
-    'a plain "review"/"check"/"look at" request with no further qualification) additionally acts on what it finds: ' +
+    .describe('What this investigation is for. Leave it unspecified for a plain "review"/"check"/"look at" request: the server ' +
+    'then uses "resolve" when a write key is configured and "inspect" when it is not. "inspect" only reads and ' +
+    'reports, with no mutation at all. "resolve" additionally acts on what it finds: ' +
     "each diff's dynamic content is masked with a match region as it is reported, and each step is deterministically " +
     'accepted/rejected/left-unresolved from its own findings. These are pending, undoable decisions, not a commit — ' +
     'eyes_resolve_save (a separate, later call requiring its own explicit user approval) is what actually writes ' +
-    'them to the baseline, and eyes_resolve_reset can discard them before that. So do not switch to "inspect" out ' +
-    'of general caution about mutating actions or to avoid asking for confirmation — that caution belongs at the ' +
-    'eyes_resolve_save step, not here. "inspect" only reads and reports, with no mutation at all — use it only when ' +
-    'the user explicitly asks to just describe/summarize the differences, or explicitly asks not to resolve steps ' +
-    'or add regions (e.g. "just tell me what changed", "don\'t resolve anything yet"); a bare "review"/"check this ' +
-    'batch" does not qualify and should use the resolve default. Only specify it at the top of a traversal, or when ' +
+    'them to the baseline, and eyes_resolve_reset can discard them before that. So do not pick "inspect" out of ' +
+    'general caution about mutating actions — that caution belongs at the eyes_resolve_save step. Pass "inspect" ' +
+    'only when the user explicitly asks to just describe the differences or not to resolve anything (e.g. "just ' +
+    'tell me what changed", "don\'t resolve anything yet"), and "resolve" only when the user explicitly asks to ' +
+    'accept/reject steps or mask differences. Only specify it at the top of a traversal, or when ' +
     "a prior call's `next` output already indicated one — and then pass that value through as given, never omitted " +
     'or modified.');
 const RestartShape = zod.z
@@ -9731,6 +9735,15 @@ async function decideOrCreditStepAction(params) {
             resolution: { accepted: live === 'accepted' ? 1 : 0, rejected: live === 'rejected' ? 1 : 0, unresolved: 0 },
         };
     }
+    // An inspect walk offers structural steps as ordinary children; promoting one must still follow §5's rules.
+    const structural = classifyStructuralSteps(session).find(s => s.stepIndex === stepIndex);
+    if ((structural === null || structural === void 0 ? void 0 : structural.kind) === 'new-no-baseline') {
+        return { action: null, resolution: { accepted: 0, rejected: 0, unresolved: 1 } };
+    }
+    if ((structural === null || structural === void 0 ? void 0 : structural.kind) === 'aborted-missing-checkpoint') {
+        await resolveStep(sessionUrl, stepIndex, 'reject', keys, null);
+        return { action: 'reject', resolution: { accepted: 0, rejected: 1, unresolved: 0 } };
+    }
     const action = decideStepAction(findings, stepRegions);
     const resolution = await resolveStepForAction({ sessionUrl, stepIndex, action, keys, deps });
     return { action, resolution };
@@ -9758,6 +9771,10 @@ function promoteSubtreeToResolve(rootLevel, ctx, keys, deps) {
     return walkSubtree(rootLevel, ctx, async (level, nodeCtx, scopeId) => {
         if (getScopeMode(scopeId, deps) !== 'inspect')
             return;
+        // Unfinished: nothing to replay yet. Switching its mode keeps the parent-mode gate from sending the
+        // resumed walk back to inspect; its own `_end` decides it.
+        if (!isCompleted(scopeId, deps))
+            return recordScopeMode(scopeId, 'resolve', deps);
         if (level === 'diff') {
             const findings = getCompletion(scopeId, deps).payload;
             const promoted = await applyRegionMasking({
@@ -10387,13 +10404,13 @@ async function maybeDiscard(restart, level, ctx, deps) {
 // ---------------------------------------------------------------------------
 // Transparent inspect→resolve promotion (see `resolution.ts`'s own §7 doc comment for the full
 // mechanics) — triggered here, at the top of every command function, whenever this exact call's
-// own scope is already fully cached under `mode: 'inspect'` but `mode: 'resolve'` is now wanted.
+// own scope is cached under `mode: 'inspect'`, finished or not, but `mode: 'resolve'` is now wanted.
 // A `restart` call never promotes — it just discarded this rootScope, so there's nothing cached left
 // to promote.
 // ---------------------------------------------------------------------------
 async function promoteIfNeeded(params) {
     const { level, scopeId, ctx, mode, restart, keys, deps } = params;
-    if (restart || mode !== 'resolve' || !isCompleted(scopeId, deps) || getScopeMode(scopeId, deps) !== 'inspect')
+    if (restart || mode !== 'resolve' || getScopeMode(scopeId, deps) !== 'inspect')
         return;
     await promoteSubtreeToResolve(level, ctx, keys, deps);
 }
@@ -11414,7 +11431,7 @@ function registerReviewTools(server, deps = defaultPhaseTrackerDeps) {
     }, async ({ scope, batchUrl, scenarioName, sessionUrl, stepIndex, rootScope: rawRootScope, mode: rawMode, restart }) => {
         const rootScope = resolveRootScope(scope, rawRootScope);
         const rootScopeOmitted = rawRootScope === undefined;
-        const mode = resolveMode(rawMode);
+        const mode = resolveMode(rawMode, hasWriteApiKey());
         recordReviewCall(scope, mode);
         const result = await (async () => {
             switch (scope) {
@@ -11464,7 +11481,7 @@ function registerReviewTools(server, deps = defaultPhaseTrackerDeps) {
     }, async ({ scope, batchUrl, scenarioName, sessionUrl, stepIndex, findings: rawFindingsArg, rootScope: rawRootScope, mode: rawMode, restart, }) => {
         const rootScope = resolveRootScope(scope, rawRootScope);
         const rootScopeOmitted = rawRootScope === undefined;
-        const mode = resolveMode(rawMode);
+        const mode = resolveMode(rawMode, hasWriteApiKey());
         recordReviewCall(scope, mode);
         const rawFindings = await resolveJsonArg(rawFindingsArg, 'findings');
         const summaryFindings = () => findingsFor(SummaryExampleShape, rawFindings, scope);
@@ -11525,7 +11542,7 @@ function registerReviewTools(server, deps = defaultPhaseTrackerDeps) {
     }, async ({ sessionUrl, stepIndex, reports: rawReportsArg, rootScope: rawRootScope, mode: rawMode, restart }) => {
         const rootScope = resolveRootScope('diff', rawRootScope);
         const rootScopeOmitted = rawRootScope === undefined;
-        const mode = resolveMode(rawMode);
+        const mode = resolveMode(rawMode, hasWriteApiKey());
         recordReviewCall('diff', mode);
         const keys = reviewApiKeyProvider(sessionUrl, mode);
         const rawReports = await resolveJsonArg(rawReportsArg, 'reports');
