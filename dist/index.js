@@ -4621,8 +4621,8 @@ function keySources() {
 
 var name = "@applitools/mcp";
 var mcpName = "io.github.applitools/applitools";
-var mcpRegistryVersion = "1.0.20";
-var version = "0.10.8";
+var mcpRegistryVersion = "1.0.21";
+var version = "0.10.9";
 var description = "Applitools MCP server for AI coding assistants";
 var main = "./dist/index.js";
 var bin = "./dist/index.js";

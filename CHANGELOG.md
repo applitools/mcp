@@ -5,6 +5,20 @@ All notable changes to the Applitools Eyes MCP will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.9](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.10.8...js/mcp@0.10.9) (2026-11-29)
+
+
+### Dependencies
+
+* @applitools/eyes-results bumped to 0.2.13
+
+* @applitools/req bumped to 1.12.0
+  #### Features
+
+  * Kerberos Negotiate auth for the HTTPS proxy | AD-17517 ([#4429](https://github.com/Applitools-Dev/sdk/issues/4429)) ([75ab97b](https://github.com/Applitools-Dev/sdk/commit/75ab97bdf5a0457b05b271c1199c6a33d7eed5ed))
+* @applitools/core-base bumped to 1.45.1
+
+
 ## [0.10.8](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.10.7...js/mcp@0.10.8) (2026-11-26)
 
 
