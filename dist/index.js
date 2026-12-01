@@ -111,6 +111,14 @@ const WORKSPACE_ENV_NAMES = [
     'APPLITOOLS_WRITE_KEY',
     'APPLITOOLS_SERVER_URL',
 ];
+const isOff = (value) => ['false', '0'].includes((value ?? '').toLowerCase());
+/** Certificate verification is on unless `false`/`0` (any case) turns it off, so a typo fails closed. */
+function tlsVerificationFromEnv(env = process.env) {
+    return {
+        rejectUnauthorized: !isOff(env.APPLITOOLS_TLS_REJECT_UNAUTHORIZED),
+        proxyRejectUnauthorized: !isOff(env.APPLITOOLS_PROXY_TLS_REJECT_UNAUTHORIZED),
+    };
+}
 /** The nearest `.env` up from `startDir` that defines any of `WORKSPACE_ENV_NAMES`; never writes `process.env`. */
 function loadEnvFromCwd(startDir = process.cwd(), deps = defaultLoadEnvDeps) {
     let dir = startDir;
@@ -2980,7 +2988,18 @@ function parseApplitoolsUrl(url) {
         throw new Error(`Missing accountId in URL: "${url}"`);
     const [, batchId, segmentAfterBatch] = batchMatch;
     const sessionId = segmentAfterBatch && !ROUTE_SEGMENTS.has(segmentAfterBatch) ? segmentAfterBatch : null;
-    return { baseUrl: urlMatch[1], batchId, sessionId, accountId: accountIdMatch[1] };
+    return { baseUrl: urlMatch[1], batchId, sessionId, accountId: decodeAccountId(accountIdMatch[1]) };
+}
+// Link rewriters may percent-encode the `~~` padding; the id is interpolated into URLs unencoded,
+// so take the decoded form only when it needs no re-encoding.
+function decodeAccountId(raw) {
+    try {
+        const decoded = decodeURIComponent(raw);
+        return encodeURIComponent(decoded) === decoded ? decoded : raw;
+    }
+    catch {
+        return raw;
+    }
 }
 /** Throws if the URL doesn't include a sessionId segment (i.e. it's a batch-only URL). */
 function parseSessionUrl(url) {
@@ -3128,6 +3147,7 @@ function makeReqResults({ serverUrl, apiKey, fetch, logger }) {
         // needs its own timeout to not hang forever.
         requestTimeout: 30000,
         connectionTimeout: 300000,
+        ...tlsVerificationFromEnv(),
         hooks: [isolateRetryPerRequest(), handleUnexpectedResponse(), guardDestination()],
         fetch,
         logger,
@@ -3281,17 +3301,18 @@ function taskIdFromLocation(location) {
  * surfaces as `503` on the result fetch (TasksController puts it there, not on status); transient
  * transport failures are the configured req's standard retry policy, not handled here.
  */
-async function getTaskStatus(baseUrl, taskId, keys, deps = {}) {
+async function getTaskStatus(baseUrl, taskId, keys, deps = {}, accountId) {
     const req = makeReqResults({ serverUrl: baseUrl, apiKey: keys.getReadKey(), ...deps });
     const response = await req(TASK_STATUS_PATH(taskId), {
         name: 'getTaskStatus',
+        query: { accountId },
         expected: [200, 201, 404],
     });
     if (response.status === 200)
         return { status: 'running', taskId };
     if (response.status === 201) {
         const resultUrl = response.headers.get('Location') ?? TASK_RESULT_PATH(taskId);
-        return { status: 'ready', result: await fetchTaskResult(baseUrl, resultUrl, keys, deps) };
+        return { status: 'ready', result: await fetchTaskResult(baseUrl, resultUrl, keys, deps, accountId) };
     }
     throw new Error(`Unknown or expired task: ${taskId}`);
 }
@@ -3303,9 +3324,9 @@ async function getTaskStatus(baseUrl, taskId, keys, deps = {}) {
  * the task contract (and excluded from the retry policy for exactly that reason), thrown with
  * the contract's own wording.
  */
-async function fetchTaskResult(baseUrl, resultUrl, keys, deps = {}) {
+async function fetchTaskResult(baseUrl, resultUrl, keys, deps = {}, accountId) {
     const req = makeReqResults({ serverUrl: baseUrl, apiKey: keys.getReadKey(), ...deps });
-    const response = await req(resultUrl, { name: 'fetchTaskResult', expected: [200, 503] });
+    const response = await req(resultUrl, { name: 'fetchTaskResult', query: { accountId }, expected: [200, 503] });
     if (response.status === 503)
         throw new Error(`Task rejected by the server: ${resultUrl}`);
     return response.json();
@@ -3356,13 +3377,13 @@ const defaultFetchPrunedDomDeps = {
  * request name, status, and response body.
  */
 async function fetchPrunedDom(options, deps = defaultFetchPrunedDomDeps) {
-    const { baseUrl, domId, keys } = options;
+    const { baseUrl, domId, keys, accountId } = options;
     const cachePath = cacheFilePath(deps, 'eyes', domId, 'json');
     const cached = deps.readFile(cachePath);
     if (cached !== null)
         return JSON.parse(cached);
     const req = makeReqResults({ serverUrl: baseUrl, apiKey: keys.getReadKey(), ...deps });
-    const response = await req(PRUNED_DOM_PATH(domId), { name: 'fetchPrunedDom', expected: 200 });
+    const response = await req(PRUNED_DOM_PATH(domId), { name: 'fetchPrunedDom', query: { accountId }, expected: 200 });
     const buffer = node_buffer.Buffer.from(await response.arrayBuffer());
     let text;
     try {
@@ -3402,7 +3423,7 @@ const defaultFetchDomDiffDeps = {
  * Every alignment is shape-checked at this boundary before it is returned or cached — see
  * `assertDomAlignment`.
  */
-async function fetchDomDiff(baseUrl, baselineDomId, checkpointDomId, keys, deps = defaultFetchDomDiffDeps) {
+async function fetchDomDiff(baseUrl, baselineDomId, checkpointDomId, keys, deps = defaultFetchDomDiffDeps, accountId) {
     const cachePath = domDiffCachePath(baselineDomId, checkpointDomId, deps);
     const cached = readCachedAlignment(cachePath, deps);
     if (cached)
@@ -3410,7 +3431,7 @@ async function fetchDomDiff(baseUrl, baselineDomId, checkpointDomId, keys, deps 
     const req = makeReqResults({ serverUrl: baseUrl, apiKey: keys.getReadKey(), ...deps });
     const response = await req(DOM_DIFF_PATH, {
         name: 'fetchDomDiff',
-        query: { baselineDomId, checkpointDomId },
+        query: { baselineDomId, checkpointDomId, accountId },
         expected: [200, 202],
     });
     if (response.status === 202) {
@@ -3418,7 +3439,7 @@ async function fetchDomDiff(baseUrl, baselineDomId, checkpointDomId, keys, deps 
         if (!location)
             throw new Error('DOM diff task started (202) but no status Location header was returned');
         const taskId = taskIdFromLocation(location);
-        const task = await getTaskStatus(baseUrl, taskId, keys, deps);
+        const task = await getTaskStatus(baseUrl, taskId, keys, deps, accountId);
         return cacheIfReady(task, taskId, cachePath, deps);
     }
     const alignment = assertDomAlignment(await response.json(), DOM_DIFF_PATH, response.status);
@@ -3435,12 +3456,12 @@ async function fetchDomDiff(baseUrl, baselineDomId, checkpointDomId, keys, deps 
  * in hand has since expired — so a re-check with a stale taskId never fails on a result that's
  * already here.
  */
-async function checkDomDiffTask(baseUrl, taskId, baselineDomId, checkpointDomId, keys, deps = defaultFetchDomDiffDeps) {
+async function checkDomDiffTask(baseUrl, taskId, baselineDomId, checkpointDomId, keys, deps = defaultFetchDomDiffDeps, accountId) {
     const cachePath = domDiffCachePath(baselineDomId, checkpointDomId, deps);
     const cached = readCachedAlignment(cachePath, deps);
     if (cached)
         return { status: 'ready', alignment: cached };
-    const task = await getTaskStatus(baseUrl, taskId, keys, deps);
+    const task = await getTaskStatus(baseUrl, taskId, keys, deps, accountId);
     return cacheIfReady(task, taskId, cachePath, deps);
 }
 function domDiffCachePath(baselineDomId, checkpointDomId, deps) {
@@ -3531,11 +3552,12 @@ async function fetchCheckpointImage(options, fetchImpl = reqTransport) {
 }
 /** A baseline or checkpoint screenshot by its own image id, as a raw PNG buffer — same binary-response exception as `fetchCheckpointImage`. */
 async function fetchImageById(options, fetchImpl = reqTransport) {
-    const { baseUrl, imageId, keys, area } = options;
+    const { baseUrl, imageId, keys, area, accountId } = options;
     let path = `/api/images/${imageId}`;
     if (area)
         path += `.clip(${area.left};${area.top};${area.width};${area.height})`;
-    const url = `${baseUrl}${path}?apiKey=${encodeURIComponent(keys.getReadKey())}`;
+    const accountQuery = accountId === undefined ? '' : `accountId=${accountId}&`;
+    const url = `${baseUrl}${path}?${accountQuery}apiKey=${encodeURIComponent(keys.getReadKey())}`;
     const response = await fetchImpl(url);
     if (!response.ok)
         throw new Error(`Failed to fetch image: ${response.status} ${response.statusText}`);
@@ -4174,6 +4196,7 @@ async function externalLog(eventName, data, level = 'Notice') {
             settings: {
                 apiKey,
                 eyesServerUrl,
+                ...tlsVerificationFromEnv(),
                 level,
                 event: {
                     type: eventName,
@@ -4621,8 +4644,8 @@ function keySources() {
 
 var name = "@applitools/mcp";
 var mcpName = "io.github.applitools/applitools";
-var mcpRegistryVersion = "1.0.21";
-var version = "0.10.9";
+var mcpRegistryVersion = "1.0.22";
+var version = "0.11.0";
 var description = "Applitools MCP server for AI coding assistants";
 var main = "./dist/index.js";
 var bin = "./dist/index.js";
@@ -5061,6 +5084,7 @@ class ApiClient {
             requestTimeout: this.timeout,
             retry: this.retryConfig,
             ...NO_REDIRECTS,
+            ...tlsVerificationFromEnv(),
         });
         if (response.status === 401) {
             throw new InvalidApiKeyError(this.apiKey);
@@ -5084,8 +5108,9 @@ class ApiClient {
                 requestTimeout: this.timeout,
                 retry: this.retryConfig,
                 ...NO_REDIRECTS,
+                ...tlsVerificationFromEnv(),
             });
-            // Handle authentication errors; a 403 refuses the key too, which account-id-resolver remembers
+            // Handle authentication errors; a 403 refuses the key too
             if (response.status === 401 || response.status === 403) {
                 throw new InvalidApiKeyError(this.apiKey);
             }
@@ -5121,6 +5146,7 @@ class ApiClient {
                 requestTimeout: this.timeout,
                 retry: this.retryConfig,
                 ...NO_REDIRECTS,
+                ...tlsVerificationFromEnv(),
             };
             const response = await req.req(`${this.baseUrl}/${endpoint}`, reqOptions);
             // Handle authentication errors
@@ -5184,15 +5210,16 @@ const VERIFY_RETRY_CONFIG = [
  * @throws Error if the API key is invalid or the request fails
  */
 async function verifyApiKeyWithServer(params) {
-    const { apiKey, serverUrl } = params;
+    const { apiKey, serverUrl, permission, accountId, retryConfig = VERIFY_RETRY_CONFIG } = params;
     assertTrustedEyesUrl(serverUrl);
     const client = new ApiClient({
         baseUrl: serverUrl,
         apiKey: apiKey,
         timeout: 2000,
-        retryConfig: VERIFY_RETRY_CONFIG,
+        retryConfig,
     });
-    const response = await client.get('api/auth/access');
+    const query = new URLSearchParams({ ...(permission && { permission }), ...(accountId && { accountId }) }).toString();
+    const response = await client.get(`api/auth/access${query && `?${query}`}`);
     log$1('debug', `API key verification response: ${JSON.stringify(response)}`);
     if (response.accountId === '') {
         throw new Error('Invalid API key');
@@ -6019,57 +6046,64 @@ function instrumentedRegistrar(server) {
 const defaultResolverDeps = {
     verify: verifyApiKeyWithServer,
 };
-// A resolved entry never expires: an accountId is a fixed property of the account behind the key.
-// Holds the in-flight promise so a burst of URL builds shares one verification.
-const accountIds = new Map();
-// A refusal can be temporary (a proxy's 403, permissions granted later), so it is retried after this long.
-const REFUSAL_TTL_MS = 5 * 60 * 1000;
-const refusalExpiry = new Map();
-function realAccountId(apiKey, serverUrl, deps) {
-    var _a, _b;
-    // serverUrl joins the key because one API key against two servers is two accounts.
-    const key = `${serverUrl}::${apiKey}`;
-    const now = (_a = deps.now) !== null && _a !== void 0 ? _a : (() => performance.now());
-    const known = accountIds.get(key);
-    if (known && ((_b = refusalExpiry.get(key)) !== null && _b !== void 0 ? _b : Infinity) > now())
-        return known;
-    const promise = deps.verify({ apiKey, serverUrl }).then(result => result.accountId);
-    accountIds.set(key, promise);
-    refusalExpiry.delete(key);
-    // A refused key is not sent again until the refusal expires; any other failure is retried next call.
-    promise.catch(error => {
-        if (accountIds.get(key) !== promise)
-            return;
-        if (error instanceof InvalidApiKeyError)
-            refusalExpiry.set(key, now() + REFUSAL_TTL_MS);
-        else
-            accountIds.delete(key);
-    });
-    return promise;
+const READ_KEY = 'read';
+// The backend compares accountIds as exact strings, and older accounts pad with `__` rather than `~~`.
+const BODY_LENGTH = 22;
+const PADDINGS = ['~~', '__'];
+// One quick retry: a failed heal only sends the id unchanged, and the next call probes again.
+const HEAL_RETRY_CONFIG = VERIFY_RETRY_CONFIG.map(retry => ({ ...retry, limit: 1, timeout: 200 }));
+// A refused id is remembered this long, so a bad id costs one probe round per window instead of per call.
+const REFUSED_TTL_MS = 5 * 60000;
+// A confirmed entry never expires: an account's padding is fixed. Holds the in-flight promise so a burst of
+// parses shares one probe.
+const probes = new Map();
+// 400 is the server's answer for no such account, 401/403 for a key that may not read there.
+const isRefusal = (error) => error instanceof InvalidApiKeyError || error.message.startsWith('HTTP 400');
+async function findPadding(body, apiKey, permission, serverUrl, deps) {
+    for (const padding of PADDINGS) {
+        const candidate = body + padding;
+        let echoed;
+        try {
+            // The permission is always sent: the server's default, execute, is refused for another account.
+            echoed = (await deps.verify({ apiKey, serverUrl, permission, accountId: candidate, retryConfig: HEAL_RETRY_CONFIG })).accountId;
+        }
+        catch (error) {
+            if (isRefusal(error))
+                continue;
+            return { answered: false };
+        }
+        // A key that cannot read across accounts answers with its own account, so only an exact echo confirms.
+        if (echoed === candidate)
+            return { accountId: candidate, answered: true };
+    }
+    return { answered: true };
 }
 /**
- * Resolves the true accountId for `apiKey` (the key the accompanying API call will use) and
- * substitutes it for `accountId` when either contains the other — a clipped input (`~~` base64
- * padding stripped) is a substring of the real id, an over-appended one contains it, and a
- * genuinely different account's id satisfies neither, so it is kept unchanged. Any verification
- * failure also returns the input unchanged.
+ * An accountId of 22 or 23 characters (padding clipped) is completed to whichever padding the server confirms for
+ * the key's `permission`; any other id, or one no padding confirms, is returned as is.
  */
-async function getFullAccountId(accountId, apiKey, serverUrl = DEFAULT_SERVER_URL, deps = defaultResolverDeps) {
-    // Padded base64 always has a length divisible by 4 and stripped padding never leaves one, so an id
-    // of such a length is already complete and a lookup could not change it.
-    if (accountId && accountId.length % 4 === 0)
+async function getFullAccountId(accountId, apiKey, permission, serverUrl = DEFAULT_SERVER_URL, deps = defaultResolverDeps) {
+    var _a;
+    if (accountId.length !== BODY_LENGTH && accountId.length !== BODY_LENGTH + 1)
         return accountId;
-    try {
-        const real = await realAccountId(apiKey, serverUrl, deps);
-        if (accountId === undefined)
-            return real;
-        if (real.includes(accountId) || accountId.includes(real))
-            return real;
-        return accountId;
+    const body = accountId.slice(0, BODY_LENGTH);
+    // Keyed by API key and permission too: whether the server confirms a padding depends on what the key may do.
+    const key = `${serverUrl}::${apiKey}::${permission}::${body}`;
+    let probe = probes.get(key);
+    if (!probe) {
+        const current = findPadding(body, apiKey, permission, serverUrl, deps);
+        const forget = () => probes.get(key) === current && probes.delete(key);
+        current.then(({ accountId: found, answered }) => {
+            if (found !== undefined)
+                return;
+            if (answered)
+                setTimeout(forget, REFUSED_TTL_MS).unref();
+            else
+                forget();
+        });
+        probes.set(key, (probe = current));
     }
-    catch {
-        return accountId;
-    }
+    return (_a = (await probe).accountId) !== null && _a !== void 0 ? _a : accountId;
 }
 
 const defaultDeps = { getFullAccountId };
@@ -6077,8 +6111,7 @@ const defaultDeps = { getFullAccountId };
 // builders alike — receives the healed accountId. The raw eyes-results parse
 // functions stay untouched as the verification-failure fallback layer.
 async function heal(parsed, keys, deps) {
-    var _a;
-    const accountId = (_a = (await deps.getFullAccountId(parsed.accountId, keys.getReadKey(), parsed.baseUrl))) !== null && _a !== void 0 ? _a : parsed.accountId;
+    const accountId = await deps.getFullAccountId(parsed.accountId, keys.getReadKey(), READ_KEY, parsed.baseUrl);
     return { ...parsed, accountId };
 }
 async function parseSessionUrlVerified(url, keys, deps = defaultDeps) {
@@ -6152,7 +6185,7 @@ const defaultCommandsDeps$1 = {
  * object (e.g. the resolution side's) satisfies it structurally without depending on this
  * module's own `CommandsDeps`.
  */
-async function fetchDomForSide(rawSession, stepIndex, side, baseUrl, keys, deps) {
+async function fetchDomForSide(rawSession, stepIndex, side, baseUrl, keys, accountId, deps) {
     var _a, _b, _c, _d, _e, _f;
     const domId = side === 'baseline'
         ? (_c = (_b = (_a = rawSession === null || rawSession === void 0 ? void 0 : rawSession.expectedAppOutput) === null || _a === void 0 ? void 0 : _a[stepIndex]) === null || _b === void 0 ? void 0 : _b.image) === null || _c === void 0 ? void 0 : _c.domId
@@ -6160,7 +6193,7 @@ async function fetchDomForSide(rawSession, stepIndex, side, baseUrl, keys, deps)
     const error = validateDomId(domId);
     if (error)
         throw new Error(error);
-    return deps.fetchPrunedDom({ baseUrl, domId: domId, keys });
+    return deps.fetchPrunedDom({ baseUrl, domId: domId, keys, accountId });
 }
 /**
  * The bounding rect of each named DOM node id on one side of a step, as captured in that side's
@@ -6177,7 +6210,7 @@ async function fetchNodeRects(url, stepIndex, side, nodeIds, keys, deps = defaul
     const { baseUrl, batchId, sessionId, accountId } = await parseSessionUrlVerified(url, keys);
     const domRoot = await deps
         .fetchRawSession({ baseUrl, batchId, sessionId, accountId, keys })
-        .then(rawSession => fetchDomForSide(rawSession, stepIndex, side, baseUrl, keys, deps))
+        .then(rawSession => fetchDomForSide(rawSession, stepIndex, side, baseUrl, keys, accountId, deps))
         .catch(() => null);
     if (!domRoot)
         return rects;
@@ -6261,7 +6294,7 @@ async function resolveEffectiveRegions(rawSession, stepIndex, url, keys, deps) {
     // A per-call closure over `keys`/`deps` around the shared `fetchDomForSide` above, since
     // each call carries its own `keys` rather than a shared module-level constant — and since
     // `mapAnchoredRegionsBySelector` expects exactly this four-argument shape.
-    const fetchDom = (raw, si, side, bu) => fetchDomForSide(raw, si, side, bu, keys, deps);
+    const fetchDom = (raw, si, side, bu) => fetchDomForSide(raw, si, side, bu, keys, accountId, deps);
     const { regions, codedRegions } = getEffectiveRegions(rawSession, stepIndex);
     const sourceSide = resolveDomIdSide('unchanged', rawSession, stepIndex);
     const domSource = await fetchDom(rawSession, stepIndex, sourceSide, baseUrl).catch(() => null);
@@ -6380,14 +6413,14 @@ async function fetchImageDiff(url, stepIndex, keys, area, deps = defaultCommands
         throw new Error(`Error generating diff image: ${error instanceof Error ? error.message : String(error)}`);
     }
 }
-async function fetchImage(baseUrl, imageId, keys, area, deps = defaultCommandsDeps$1) {
+async function fetchImage(baseUrl, imageId, keys, accountId, area, deps = defaultCommandsDeps$1) {
     const areaKey = area ? `_${area.left}_${area.top}_${area.width}_${area.height}` : '';
     const filePath = cacheFilePath(defaultFsCacheDeps, 'eyes', `${imageId}${areaKey}`, 'png');
     if (fs__namespace.existsSync(filePath)) {
         return filePath;
     }
     try {
-        const buffer = await deps.fetchImageById({ baseUrl, imageId, keys, area });
+        const buffer = await deps.fetchImageById({ baseUrl, imageId, keys, accountId, area });
         fs__namespace.writeFileSync(filePath, buffer);
         return filePath;
     }
@@ -6395,9 +6428,9 @@ async function fetchImage(baseUrl, imageId, keys, area, deps = defaultCommandsDe
         throw new Error(`Error fetching image: ${error instanceof Error ? error.message : String(error)}`);
     }
 }
-async function fetchDom(baseUrl, domId, keys, area, deps = defaultCommandsDeps$1) {
+async function fetchDom(baseUrl, domId, keys, accountId, area, deps = defaultCommandsDeps$1) {
     try {
-        const prunedDom = await deps.fetchPrunedDom({ baseUrl, domId, keys });
+        const prunedDom = await deps.fetchPrunedDom({ baseUrl, domId, keys, accountId });
         const output = area ? getDomArea(prunedDom, area) : prunedDom;
         const areaKey = area ? `_${area.left}_${area.top}_${area.width}_${area.height}` : '';
         const filePath = cacheFilePath(defaultFsCacheDeps, 'eyes', `${domId}${areaKey}`, 'json');
@@ -6454,18 +6487,18 @@ async function awaitWithinBudget(first, recheck, sleep, budgetMs, signal) {
 }
 /** Submits the domId pair and waits within the budget. A `running` return means the budget ran
  * out first — resume with `awaitDomDiffTask` and the returned taskId, never by guessing. */
-async function awaitDomDiff(baseUrl, baselineDomId, checkpointDomId, keys, signal, deps = defaultAwaitDomDiffDeps, budgetMs = AWAIT_BUDGET_MS) {
+async function awaitDomDiff(baseUrl, baselineDomId, checkpointDomId, keys, accountId, signal, deps = defaultAwaitDomDiffDeps, budgetMs = AWAIT_BUDGET_MS) {
     var _a;
-    const first = await deps.fetchDomDiff(baseUrl, baselineDomId, checkpointDomId, keys);
-    return awaitWithinBudget(first, taskId => deps.checkDomDiffTask(baseUrl, taskId, baselineDomId, checkpointDomId, keys), (_a = deps.sleep) !== null && _a !== void 0 ? _a : defaultSleep, budgetMs, signal);
+    const first = await deps.fetchDomDiff(baseUrl, baselineDomId, checkpointDomId, keys, undefined, accountId);
+    return awaitWithinBudget(first, taskId => deps.checkDomDiffTask(baseUrl, taskId, baselineDomId, checkpointDomId, keys, undefined, accountId), (_a = deps.sleep) !== null && _a !== void 0 ? _a : defaultSleep, budgetMs, signal);
 }
 /** Resumes waiting on an already-submitted task (a prior call's `running` taskId) — probes the
  * task directly instead of resubmitting the pair, with the same budgeted cadence. A ready result
  * still lands in the same domId-pair cache, so later calls for the pair are instant. */
-async function awaitDomDiffTask(baseUrl, taskId, baselineDomId, checkpointDomId, keys, signal, deps = defaultAwaitDomDiffDeps, budgetMs = AWAIT_BUDGET_MS) {
+async function awaitDomDiffTask(baseUrl, taskId, baselineDomId, checkpointDomId, keys, accountId, signal, deps = defaultAwaitDomDiffDeps, budgetMs = AWAIT_BUDGET_MS) {
     var _a;
-    const first = await deps.checkDomDiffTask(baseUrl, taskId, baselineDomId, checkpointDomId, keys);
-    return awaitWithinBudget(first, nextTaskId => deps.checkDomDiffTask(baseUrl, nextTaskId, baselineDomId, checkpointDomId, keys), (_a = deps.sleep) !== null && _a !== void 0 ? _a : defaultSleep, budgetMs, signal);
+    const first = await deps.checkDomDiffTask(baseUrl, taskId, baselineDomId, checkpointDomId, keys, undefined, accountId);
+    return awaitWithinBudget(first, nextTaskId => deps.checkDomDiffTask(baseUrl, nextTaskId, baselineDomId, checkpointDomId, keys, undefined, accountId), (_a = deps.sleep) !== null && _a !== void 0 ? _a : defaultSleep, budgetMs, signal);
 }
 
 const defaultFetchVisibleDomDiffDeps = {
@@ -6515,8 +6548,8 @@ async function fetchVisibleDomDiff(url, stepIndex, keys, area, taskId, signal, d
         // requested or how the step's match settings/regions have changed since. A given taskId
         // resumes that earlier submission's task directly instead of resubmitting the pair.
         const alignment = taskId
-            ? await deps.awaitDomDiffTask(baseUrl, taskId, baselineDomId, checkpointDomId, keys, signal, undefined, budgetMs)
-            : await deps.awaitDomDiff(baseUrl, baselineDomId, checkpointDomId, keys, signal, undefined, budgetMs);
+            ? await deps.awaitDomDiffTask(baseUrl, taskId, baselineDomId, checkpointDomId, keys, accountId, signal, undefined, budgetMs)
+            : await deps.awaitDomDiff(baseUrl, baselineDomId, checkpointDomId, keys, accountId, signal, undefined, budgetMs);
         if (alignment.status === 'running')
             return { status: 'computing', taskId: alignment.taskId };
         let domDiff = alignment.alignment.diff;
@@ -6600,7 +6633,7 @@ async function fetchEvidence(sessionUrl, stepIndex, areaRects, keys) {
     const step = (_a = session.steps) === null || _a === void 0 ? void 0 : _a[stepIndex];
     if (!step)
         throw new Error(`Step index ${stepIndex} is out of range for this session.`);
-    const { baseUrl } = parseSessionUrl(sessionUrl);
+    const { baseUrl, accountId } = await parseSessionUrlVerified(sessionUrl, keys);
     const areas = areaRects.map(areaRect => {
         const candidates = evidenceCandidates(step, areaRect);
         return {
@@ -6620,7 +6653,7 @@ async function fetchEvidence(sessionUrl, stepIndex, areaRects, keys) {
             paths[areaIndex][imageIndex] =
                 request.imageId === undefined
                     ? await fetchImageDiff(sessionUrl, stepIndex, keys, request.rect)
-                    : await fetchImage(baseUrl, request.imageId, keys, request.rect);
+                    : await fetchImage(baseUrl, request.imageId, keys, accountId, request.rect);
         }
     }
     await Promise.all(Array.from({ length: Math.min(EVIDENCE_FETCH_CONCURRENCY, tasks.length) }, fetchNext));
@@ -6729,7 +6762,7 @@ async function walkHistoricSources(options, currentIndex, trackers, deps, signal
     let examined = 0;
     const skipped = [];
     const fetchAlignment = async (baselineDomId, checkpointDomId) => {
-        const result = await deps.awaitDomDiff(baseUrl, baselineDomId, checkpointDomId, keys, signal);
+        const result = await deps.awaitDomDiff(baseUrl, baselineDomId, checkpointDomId, keys, accountId, signal);
         if (result.status === 'running') {
             // Ready alignments land in the domId-pair cache, so the re-call resumes right here with
             // every completed hop answered instantly — no continuation token needed.
@@ -7139,8 +7172,8 @@ function registerEyesInspectDataTools(server, phaseTrackerDeps = defaultPhaseTra
         annotations: READ_ONLY,
     }, async ({ sessionUrl, imageId, rect }) => {
         const keys = readOnlyApiKeyProvider(sessionUrl);
-        const { baseUrl } = parseSessionUrl(sessionUrl);
-        const filePath = await fetchImage(baseUrl, imageId, keys, rect);
+        const { baseUrl, accountId } = await parseSessionUrlVerified(sessionUrl, keys);
+        const filePath = await fetchImage(baseUrl, imageId, keys, accountId, rect);
         logDataToolCall(sessionScopeId(sessionUrl), EYES_INSPECT_TOOLS.image, { imageId, rect }, phaseTrackerDeps);
         return textResult(filePath);
     });
@@ -7192,8 +7225,8 @@ function registerEyesInspectDataTools(server, phaseTrackerDeps = defaultPhaseTra
         const domIdError = validateDomId(domId);
         if (domIdError)
             throw new Error(domIdError);
-        const { baseUrl } = parseSessionUrl(sessionUrl);
-        const filePath = await fetchDom(baseUrl, domId, keys, rect);
+        const { baseUrl, accountId } = await parseSessionUrlVerified(sessionUrl, keys);
+        const filePath = await fetchDom(baseUrl, domId, keys, accountId, rect);
         logDataToolCall(sessionScopeId(sessionUrl), EYES_INSPECT_TOOLS.dom, { domId, rect }, phaseTrackerDeps);
         return textResult(filePath);
     });
@@ -7453,9 +7486,10 @@ async function reconcileRegionsForSide(rawSession, stepIndex, domIdSideAction, b
     const previousSide = resolveDomIdSide('unchanged', rawSession, stepIndex);
     const newSide = resolveDomIdSide(domIdSideAction, rawSession, stepIndex);
     const regionPairs = getEffectiveRegions(rawSession, stepIndex).regions;
+    const fetchDom = (raw, si, side, bu) => fetchDomForSide(raw, si, side, bu, keys, accountId, deps);
     let remapped = false;
     if (newSide !== previousSide && regionPairs.some(p => !p.baseline || !p.checkpoint)) {
-        const domPrevious = await fetchDomForSide(rawSession, stepIndex, previousSide, baseUrl, keys, deps).catch(() => null);
+        const domPrevious = await fetchDom(rawSession, stepIndex, previousSide, baseUrl).catch(() => null);
         const { anchored, nonAnchored } = checkRegions(regionPairs, domPrevious);
         const staleCleared = clearStaleSelectors(nonAnchored);
         const healedByRect = healNonAnchoredRegionsBySourceRect(nonAnchored, domPrevious);
@@ -7464,7 +7498,7 @@ async function reconcileRegionsForSide(rawSession, stepIndex, domIdSideAction, b
             baseUrl,
             accountId,
             keys,
-            fetchDomForSide: (raw, si, side, bu) => fetchDomForSide(raw, si, side, bu, keys, deps),
+            fetchDomForSide: fetchDom,
             getCompatibleSelectors: deps.getCompatibleSelectors,
         });
         remapped = staleCleared || healedByRect || mapped;
@@ -7605,6 +7639,7 @@ async function updateRegions(url, stepIndex, action, rawRegionOps, keys, propaga
     }
     try {
         const { baseUrl, batchId, sessionId, accountId, rawSession } = await fetchAndPrepareSession(url, stepIndex, keys, deps);
+        const fetchDom = (side) => fetchDomForSide(rawSession, stepIndex, side, baseUrl, keys, accountId, deps);
         // domIdSideAction is always 'unchanged' here — baseline-regions/checkpoint-regions never
         // change resolution, so newSide always equals previousSide and the remap branch is a no-op.
         const { entries, newSide } = await reconcileRegionsForSide(rawSession, stepIndex, 'unchanged', baseUrl, accountId, keys, deps);
@@ -7618,10 +7653,10 @@ async function updateRegions(url, stepIndex, action, rawRegionOps, keys, propaga
         // ids/rects describe.
         let domRef = null;
         if (idTargets.length > 0) {
-            domRef = await fetchDomForSide(rawSession, stepIndex, refSide, baseUrl, keys, deps);
+            domRef = await fetchDom(refSide);
         }
         else if (hasRectTargets) {
-            domRef = await fetchDomForSide(rawSession, stepIndex, refSide, baseUrl, keys, deps).catch(() => null);
+            domRef = await fetchDom(refSide).catch(() => null);
         }
         // An id absent from refSide's DOM throws here (resolveNodeIdsToNodes's own "not found"
         // error) — before anything is sent to the API, so a bad id fails cleanly with no partial
@@ -7652,7 +7687,7 @@ async function updateRegions(url, stepIndex, action, rawRegionOps, keys, propaga
             if (toConvert.length > 0) {
                 const imageRef = imageForSide(rawSession, stepIndex, refSide);
                 const imageNew = imageForSide(rawSession, stepIndex, newSide);
-                const domNew = await fetchDomForSide(rawSession, stepIndex, newSide, baseUrl, keys, deps).catch(() => null);
+                const domNew = await fetchDom(newSide).catch(() => null);
                 const selectors = toConvert.map(([, region]) => region.domSelector);
                 let mapped;
                 try {
@@ -9843,7 +9878,9 @@ function promoteSubtreeToResolve(rootLevel, ctx, keys, deps) {
  */
 async function fetchReviewableSessions(batchUrl, keys) {
     const simplified = await fetchSimplifiedBatchSessions(batchUrl, keys);
-    const { baseUrl, batchId, accountId } = await parseBatchUrlVerified(batchUrl, keys);
+    // The URL's own accountId, not the healed one: scope ids are keyed by it (scope-ids.ts), so every URL a
+    // review builds must carry the root's string or parent and child scopes stop matching.
+    const { baseUrl, batchId, accountId } = parseBatchUrl(batchUrl);
     const toEntry = (s) => ({
         sessionUrl: buildSessionUrl({ baseUrl, batchId, accountId, sessionId: s.sessionId }),
         sessionName: s.sessionName,
@@ -10889,7 +10926,8 @@ async function sessionEnd(params) {
             },
         };
     }
-    const { baseUrl, batchId, accountId } = await parseSessionUrlVerified(sessionUrl, keys);
+    // Not healed, as in fetchReviewableSessions.
+    const { baseUrl, batchId, accountId } = parseSessionUrl(sessionUrl);
     const batchUrl = buildBatchUrl({ baseUrl, batchId, accountId });
     const mismatch = checkParentModeMismatch('session', rootScope, scenarioScopeIdForSession(sessionUrl, session.sessionName), mode, retryCall, deps);
     if (mismatch)
@@ -11137,7 +11175,8 @@ async function stepEnd(params) {
             deps,
             scenario: async () => {
                 const { sessionName } = await fetchSteps(sessionUrl, keys);
-                const { baseUrl, batchId, accountId } = await parseSessionUrlVerified(sessionUrl, keys);
+                // Not healed, as in fetchReviewableSessions.
+                const { baseUrl, batchId, accountId } = parseSessionUrl(sessionUrl);
                 return scenarioAscent(buildBatchUrl({ baseUrl, batchId, accountId }), sessionName, rootScope, mode, deps);
             },
         }),
@@ -11690,6 +11729,7 @@ async function startServer() {
     await server.connect(transport);
     log$1('info', '[MCP Server] Applitools MCP Server started successfully (Stdio Mode)');
     log$1('info', `[MCP Server] Experimental tools ${experimental ? 'enabled' : 'disabled'}`);
+    log$1('info', `[MCP Server] TLS certificate verification ${tlsVerificationFromEnv().rejectUnauthorized ? 'enabled' : 'disabled'}`);
     log$1('info', `[MCP Server] Available tools: ${registeredToolNames(experimental).join(', ')}`);
     log$1('info', `[MCP Server] Available resources: documentation (${RESOURCE_URIS.DOCUMENTATION_README})`);
 }

@@ -5,6 +5,57 @@ All notable changes to the Applitools Eyes MCP will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.10.9...js/mcp@0.11.0) (2026-11-30)
+
+
+### Features
+
+* pass the session URL's accountId on image and DOM requests | AD-17981 ([#4513](https://github.com/Applitools-Dev/sdk/issues/4513)) ([7be0911](https://github.com/Applitools-Dev/sdk/commit/7be0911134e0476898bace26c3f0fe3a368acc03))
+
+
+### Bug Fixes
+
+* verify TLS certificates by default | AD-18354 ([#4553](https://github.com/Applitools-Dev/sdk/issues/4553)) ([98d8252](https://github.com/Applitools-Dev/sdk/commit/98d82527db52a4a6931657c86398c1c470fc67d2))
+
+
+### Dependencies
+
+* @applitools/eyes-results bumped to 0.3.0
+  #### Features
+
+  * pass the session URL's accountId on image and DOM requests | AD-17981 ([#4513](https://github.com/Applitools-Dev/sdk/issues/4513)) ([7be0911](https://github.com/Applitools-Dev/sdk/commit/7be0911134e0476898bace26c3f0fe3a368acc03))
+
+
+  #### Bug Fixes
+
+  * verify TLS certificates by default | AD-18354 ([#4553](https://github.com/Applitools-Dev/sdk/issues/4553)) ([98d8252](https://github.com/Applitools-Dev/sdk/commit/98d82527db52a4a6931657c86398c1c470fc67d2))
+
+
+
+* @applitools/logger bumped to 2.3.6
+  #### Bug Fixes
+
+  * keep the base console handler when a logger is extended ([#4563](https://github.com/Applitools-Dev/sdk/issues/4563)) ([8611837](https://github.com/Applitools-Dev/sdk/commit/8611837c62e09274c33a8e6cd4465b429c5ca8ea))
+  * warn when Target.frame is used on the Ultrafast Grid | FLD-5020 ([#4564](https://github.com/Applitools-Dev/sdk/issues/4564)) ([2d7d27f](https://github.com/Applitools-Dev/sdk/commit/2d7d27f0b29d194f5c0ff03d29851d8ae06185b3))
+* @applitools/req bumped to 1.13.0
+  #### Features
+
+  * opt-in TLS certificate verification for origin and proxy | AD-18354 ([#4543](https://github.com/Applitools-Dev/sdk/issues/4543)) ([3999355](https://github.com/Applitools-Dev/sdk/commit/39993557dcd66e33249172c931557fac87aec57c))
+
+
+
+* @applitools/image bumped to 1.3.8
+
+* @applitools/core-base bumped to 1.45.2
+  #### Bug Fixes
+
+  * verify TLS certificates by default | AD-18354 ([#4553](https://github.com/Applitools-Dev/sdk/issues/4553)) ([98d8252](https://github.com/Applitools-Dev/sdk/commit/98d82527db52a4a6931657c86398c1c470fc67d2))
+
+
+
+* @applitools/test-server bumped to 1.4.13
+
+
 ## [0.10.9](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.10.8...js/mcp@0.10.9) (2026-11-29)
 
 

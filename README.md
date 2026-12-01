@@ -196,6 +196,9 @@ APPLITOOLS_WRITE_KEY=<your write-only key>
 
 Keys are sent only over `https` to `applitools.com` and its subdomains. A server URL or Eyes dashboard URL on any other host is refused.
 
+## Certificate verification
+The server verifies the TLS certificate of every Applitools server it connects to. Behind a TLS-inspecting proxy, set `NODE_EXTRA_CA_CERTS` to your company CA's PEM file, or set `APPLITOOLS_TLS_REJECT_UNAUTHORIZED=false` to turn verification off. Set either in the `env` of your MCP configuration; a project `.env` is not read for them.
+
 ## Available Tools
 
 ### Setup & Configuration
