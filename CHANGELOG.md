@@ -5,6 +5,20 @@ All notable changes to the Applitools Eyes MCP will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.11.0...js/mcp@0.11.1) (2026-12-09)
+
+
+### Dependencies
+
+* @applitools/req bumped to 1.13.1
+  #### Bug Fixes
+
+  * no uncaught AbortError when the connection timeout expires during a retry pause | AD-17060 ([#4673](https://github.com/Applitools-Dev/sdk/issues/4673)) ([c5f4300](https://github.com/Applitools-Dev/sdk/commit/c5f43006b527c43a18b82475292f3c908843fa2a))
+* @applitools/eyes-results bumped to 0.3.1
+
+* @applitools/core-base bumped to 1.45.3
+
+
 ## [0.11.0](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.10.9...js/mcp@0.11.0) (2026-11-30)
 
 
