@@ -1,8 +1,8 @@
 {
   "name": "@applitools/mcp",
   "mcpName": "io.github.applitools/applitools",
-  "mcpRegistryVersion": "1.0.23",
-  "version": "0.11.1",
+  "mcpRegistryVersion": "1.0.24",
+  "version": "0.12.0",
   "description": "Applitools MCP server for AI coding assistants",
   "main": "./dist/index.js",
   "bin": "./dist/index.js",
@@ -13,7 +13,7 @@
     "build:bundle": "yarn clean && yarn build && BUILD_MODE=bundle yarn type-check && BUILD_MODE=bundle rollup -c",
     "build:watch": "rollup -c --watch",
     "prepublishOnly": "yarn build",
-    "test": "yarn test:mocha && yarn test:tools",
+    "test": "yarn test:mocha && yarn test:tools && yarn workspace @applitools/auth test",
     "test:mocha": "mocha test/**/*.spec.ts --parallel",
     "test:tools": "vitest run",
     "test:smoke": "node test/smoke/server-boot.mjs",
@@ -65,6 +65,7 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@applitools/auth": "workspace:*",
     "@applitools/test-utils": "workspace:^",
     "@rollup/plugin-commonjs": "^25.0.7",
     "@rollup/plugin-json": "^6.1.0",

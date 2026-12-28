@@ -5,6 +5,36 @@ All notable changes to the Applitools Eyes MCP will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.11.1...js/mcp@0.12.0) (2026-12-28)
+
+
+### Features
+
+* sign in from the chat with the eyes_authenticate tool | AD-18915 ([#4740](https://github.com/Applitools-Dev/sdk/issues/4740)) ([35b0672](https://github.com/Applitools-Dev/sdk/commit/35b06721136248b6916d30bbf34eb4908741c598))
+* sign in with the auth command, and view-only teams in the review and resolve tools | AD-18914 ([#4734](https://github.com/Applitools-Dev/sdk/issues/4734)) ([417bdf3](https://github.com/Applitools-Dev/sdk/commit/417bdf346e2ebb292898eb3a9fab129bd605056e))
+
+
+### Bug Fixes
+
+* keep API keys out of the agent's context | AD-18380 ([#4687](https://github.com/Applitools-Dev/sdk/issues/4687)) ([23f57db](https://github.com/Applitools-Dev/sdk/commit/23f57db13168a299bc71ada9d8d53f4a8d0b0def))
+
+
+### Dependencies
+
+* @applitools/eyes-results bumped to 0.4.0
+  #### Features
+
+  * send an OAuth bearer token when the key provider supplies one | AD-18914 ([#4685](https://github.com/Applitools-Dev/sdk/issues/4685)) ([960913b](https://github.com/Applitools-Dev/sdk/commit/960913b96a3dceef5eb7b12233ccab81e5bcfb56))
+* @applitools/core-base bumped to 1.46.0
+  #### Features
+
+  * support customPatterns in dynamicMatchLevelSettings | AD-14005 ([#4752](https://github.com/Applitools-Dev/sdk/issues/4752)) ([9793aa3](https://github.com/Applitools-Dev/sdk/commit/9793aa33d2bc8c62fd361b021b8052406bafa537))
+
+
+  #### Bug Fixes
+
+  * surface the original error when aborting an ended session 404s | AD-18849 ([#4692](https://github.com/Applitools-Dev/sdk/issues/4692)) ([a04d98b](https://github.com/Applitools-Dev/sdk/commit/a04d98b48a79777f2cf43ff69c4d5676774807c7))
+
 ## [0.11.1](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.11.0...js/mcp@0.11.1) (2026-12-09)
 
 
