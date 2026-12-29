@@ -54,16 +54,16 @@ var dist = {};
 
 var browser = {};
 
-var __importDefault$2 = (commonjsGlobal && commonjsGlobal.__importDefault) || function (mod) {
+var __importDefault$1 = (commonjsGlobal && commonjsGlobal.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(browser, "__esModule", { value: true });
 browser.openBrowser = void 0;
 const child_process_1 = require$$0;
 const fs_1 = fs;
-const promises_1$2 = require$$2;
-const os_1$1 = __importDefault$2(os);
-const path_1$1 = __importDefault$2(path);
+const promises_1 = require$$2;
+const os_1 = __importDefault$1(os);
+const path_1 = __importDefault$1(path);
 const escapeHtml$1 = (text) => text.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 /**
  * Opens a URL in the system browser. Rejects when no opener could be started.
@@ -74,11 +74,11 @@ const escapeHtml$1 = (text) => text.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0
  */
 async function openBrowser(url, options = {}) {
     const { keepFileMs = 60000 } = options;
-    const dir = await (0, promises_1$2.mkdtemp)(path_1$1.default.join(os_1$1.default.tmpdir(), 'applitools-sign-in-')); // created 0700
-    const file = path_1$1.default.join(dir, 'open.html');
+    const dir = await (0, promises_1.mkdtemp)(path_1.default.join(os_1.default.tmpdir(), 'applitools-sign-in-')); // created 0700
+    const file = path_1.default.join(dir, 'open.html');
     const remove = () => (0, fs_1.rmSync)(dir, { recursive: true, force: true });
     try {
-        await (0, promises_1$2.writeFile)(file, `<!doctype html><meta http-equiv="refresh" content="0;url=${escapeHtml$1(url)}">`, {
+        await (0, promises_1.writeFile)(file, `<!doctype html><meta http-equiv="refresh" content="0;url=${escapeHtml$1(url)}">`, {
             mode: 0o600,
             flag: 'wx',
         });
@@ -176,6 +176,7 @@ var config = {};
 	        scope: options.scope || exports.DEFAULT_SCOPE,
 	        authorizeUrl,
 	        tokenUrl,
+	        revokeUrl: new URL('revoke', tokenUrl).toString(),
 	        issuer: normalizeServerUrl(options.issuer || serverUrl),
 	        requireIssuer: (_a = options.requireIssuer) !== null && _a !== void 0 ? _a : false,
 	        accountId: options.accountId || undefined,
@@ -187,7 +188,7 @@ var config = {};
 var errors = {};
 
 Object.defineProperty(errors, "__esModule", { value: true });
-errors.errnoCode = errors.TokenStorageError = errors.TokenRequestError = errors.AuthExpiredError = errors.SignInError = errors.AuthError = void 0;
+errors.errnoCode = errors.KeychainTimeoutError = errors.TokenStorageError = errors.TokenRequestError = errors.AuthExpiredError = errors.SignInError = errors.NO_ACCOUNT = errors.AuthError = void 0;
 /** Base class of every error the auth module throws. */
 class AuthError extends Error {
     constructor(message, options = {}) {
@@ -197,6 +198,8 @@ class AuthError extends Error {
     }
 }
 errors.AuthError = AuthError;
+/** The description the server sends with `access_denied` when the user has no team to sign in to. */
+errors.NO_ACCOUNT = 'no_account';
 /** The browser step ended without an authorization code. */
 class SignInError extends AuthError {
     constructor(reason, detail) {
@@ -243,6 +246,10 @@ errors.TokenRequestError = TokenRequestError;
 class TokenStorageError extends AuthError {
 }
 errors.TokenStorageError = TokenStorageError;
+/** The OS keychain did not answer in time, most likely waiting on a system dialog that asks to allow access. */
+class KeychainTimeoutError extends TokenStorageError {
+}
+errors.KeychainTimeoutError = KeychainTimeoutError;
 function errnoCode(error) {
     return error === null || error === void 0 ? void 0 : error.code;
 }
@@ -250,138 +257,167 @@ errors.errnoCode = errnoCode;
 
 var oauthClient = {};
 
-Object.defineProperty(oauthClient, "__esModule", { value: true });
-oauthClient.accessTokenClaims = oauthClient.accessTokenExpiry = oauthClient.refreshTokens = oauthClient.exchangeCode = oauthClient.buildAuthorizeUrl = void 0;
-const buffer_1$2 = require$$0$1;
-const errors_1$2 = errors;
-const REQUEST_TIMEOUT_MS = 10000;
-/** Used when neither the token's exp nor expires_in gives a lifetime. */
-const DEFAULT_EXPIRES_IN_SEC = 900;
-function buildAuthorizeUrl(config, params) {
-    const url = new URL(config.authorizeUrl);
-    url.search = new URLSearchParams({
-        response_type: 'code',
-        client_id: config.clientId,
-        // Not last: team ids end in "_", and a link that ends in "__" loses it when a terminal or markdown renders it.
-        ...(config.accountId ? { account_id: config.accountId } : {}),
-        redirect_uri: params.redirectUri,
-        scope: config.scope,
-        state: params.state,
-        code_challenge: params.codeChallenge,
-        code_challenge_method: 'S256',
-    }).toString();
-    return url.toString();
-}
-oauthClient.buildAuthorizeUrl = buildAuthorizeUrl;
-function exchangeCode(config, params, options = {}) {
-    const grant = {
-        grant_type: 'authorization_code',
-        code: params.code,
-        redirect_uri: params.redirectUri,
-        code_verifier: params.codeVerifier,
-    };
-    return requestTokens(config, grant, options);
-}
-oauthClient.exchangeCode = exchangeCode;
-/** With accountId the server issues the token for that team (a team change). */
-function refreshTokens(config, refreshToken, options = {}) {
-    const grant = {
-        grant_type: 'refresh_token',
-        refresh_token: refreshToken,
-        ...(options.accountId ? { account_id: options.accountId } : {}),
-    };
-    return requestTokens(config, grant, options);
-}
-oauthClient.refreshTokens = refreshTokens;
-async function requestTokens(config, grant, options) {
-    var _a;
-    const { fetch: fetchFn = fetch, now = Date.now } = options;
-    let response;
-    let text;
-    try {
-        response = await fetchFn(config.tokenUrl, {
-            method: 'POST',
-            // The Eyes token endpoint takes only JSON; a form body gets 415.
-            headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({ ...grant, client_id: config.clientId }),
-            // A redirect would send the code or the refresh token on to a URL nobody checked.
-            redirect: 'error',
-            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-        });
-        text = await response.text();
-    }
-    catch (cause) {
-        throw new errors_1$2.TokenRequestError('network', `Token request to ${config.tokenUrl} failed`, { cause });
-    }
-    const status = response.status;
-    const json = parseJson(text);
-    // A proxy or a busy server answers with a page, an empty body or its own JSON, not with an OAuth
-    // error: the grant may still be valid.
-    if (typeof (json === null || json === void 0 ? void 0 : json.error) !== 'string' && (status >= 500 || status === 408 || status === 429)) {
-        throw new errors_1$2.TokenRequestError('network', `Token endpoint is not available (HTTP ${status})`, { status });
-    }
-    if (json === undefined) {
-        throw new errors_1$2.TokenRequestError('invalid_response', `Token endpoint returned a non-JSON body (HTTP ${status})`, {
-            status,
-        });
-    }
-    if (!response.ok || typeof json.error === 'string') {
-        const code = typeof json.error === 'string' ? json.error : 'server_error';
-        const description = typeof json.error_description === 'string' ? `: ${json.error_description}` : '';
-        throw new errors_1$2.TokenRequestError('oauth', `${code}${description} (HTTP ${status})`, { code, status });
-    }
-    if (typeof json.access_token !== 'string' || !json.access_token) {
-        throw new errors_1$2.TokenRequestError('invalid_response', 'Token response has no access_token', { status });
-    }
-    const expiresIn = Number(json.expires_in);
-    const fromExp = accessTokenExpiry(json.access_token, now());
-    const accountId = (_a = accessTokenClaims(json.access_token)) === null || _a === void 0 ? void 0 : _a.accountId;
-    return {
-        accessToken: json.access_token,
-        refreshToken: typeof json.refresh_token === 'string' ? json.refresh_token : undefined,
-        expiresAt: fromExp !== null && fromExp !== void 0 ? fromExp : now() + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : DEFAULT_EXPIRES_IN_SEC) * 1000,
-        scope: typeof json.scope === 'string' ? json.scope : undefined,
-        ...(typeof accountId === 'string' && accountId ? { accountId } : {}),
-    };
-}
-/** An exp further away than this is not trusted as a refresh time. */
-const MAX_EXP_AHEAD_MS = 24 * 60 * 60 * 1000;
-/**
- * The expiry of a JWT access token from its exp claim, in milliseconds, or undefined.
- * Read only to know when to refresh: the token response has no expires_in, and the server
- * checks the signature.
- */
-function accessTokenExpiry(token, now) {
-    var _a;
-    const at = Number((_a = accessTokenClaims(token)) === null || _a === void 0 ? void 0 : _a.exp) * 1000;
-    return Number.isFinite(at) && at > now && at <= now + MAX_EXP_AHEAD_MS ? at : undefined;
-}
-oauthClient.accessTokenExpiry = accessTokenExpiry;
-/** The payload of a JWT access token, unverified: the server checks the signature. */
-function accessTokenClaims(token) {
-    const payload = token.split('.')[1];
-    if (!payload)
-        return undefined;
-    try {
-        const claims = JSON.parse(buffer_1$2.Buffer.from(payload, 'base64url').toString('utf8'));
-        return claims && typeof claims === 'object' ? claims : undefined;
-    }
-    catch {
-        return undefined;
-    }
-}
-oauthClient.accessTokenClaims = accessTokenClaims;
-function parseJson(text) {
-    if (!text)
-        return undefined;
-    try {
-        const value = JSON.parse(text);
-        return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
-    }
-    catch {
-        return undefined;
-    }
-}
+(function (exports) {
+	Object.defineProperty(exports, "__esModule", { value: true });
+	exports.accessTokenClaims = exports.accessTokenExpiry = exports.revokeRefreshToken = exports.refreshTokens = exports.exchangeCode = exports.buildAuthorizeUrl = exports.REVOKE_TIMEOUT_MS = exports.REQUEST_TIMEOUT_MS = void 0;
+	const buffer_1 = require$$0$1;
+	const errors_1 = errors;
+	/** How long one token request may take. */
+	exports.REQUEST_TIMEOUT_MS = 10000;
+	/** Shorter than a token request: the user waits for the log out, and it completes without the server. */
+	exports.REVOKE_TIMEOUT_MS = 5000;
+	/** Used when neither the token's exp nor expires_in gives a lifetime. */
+	const DEFAULT_EXPIRES_IN_SEC = 900;
+	function buildAuthorizeUrl(config, params) {
+	    const url = new URL(config.authorizeUrl);
+	    url.search = new URLSearchParams({
+	        response_type: 'code',
+	        client_id: config.clientId,
+	        // Not last: team ids end in "_", and a link that ends in "__" loses it when a terminal or markdown renders it.
+	        ...(config.accountId ? { account_id: config.accountId } : {}),
+	        redirect_uri: params.redirectUri,
+	        scope: config.scope,
+	        state: params.state,
+	        code_challenge: params.codeChallenge,
+	        code_challenge_method: 'S256',
+	    }).toString();
+	    return url.toString();
+	}
+	exports.buildAuthorizeUrl = buildAuthorizeUrl;
+	function exchangeCode(config, params, options = {}) {
+	    const grant = {
+	        grant_type: 'authorization_code',
+	        code: params.code,
+	        redirect_uri: params.redirectUri,
+	        code_verifier: params.codeVerifier,
+	    };
+	    return requestTokens(config, grant, options);
+	}
+	exports.exchangeCode = exchangeCode;
+	/** With accountId the server issues the token for that team (a team change). */
+	function refreshTokens(config, refreshToken, options = {}) {
+	    const grant = {
+	        grant_type: 'refresh_token',
+	        refresh_token: refreshToken,
+	        ...(options.accountId ? { account_id: options.accountId } : {}),
+	    };
+	    return requestTokens(config, grant, options);
+	}
+	exports.refreshTokens = refreshTokens;
+	/** Ends the sign-in on the server (RFC 7009). False when the server did not confirm it. */
+	async function revokeRefreshToken(config, refreshToken, fetchFn = fetch) {
+	    var _a;
+	    try {
+	        const response = await fetchFn(config.revokeUrl, {
+	            method: 'POST',
+	            // Unlike the token endpoint, this one takes only a form body.
+	            headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+	            body: new URLSearchParams({
+	                token: refreshToken,
+	                token_type_hint: 'refresh_token',
+	                client_id: config.clientId,
+	            }).toString(),
+	            redirect: 'error',
+	            signal: AbortSignal.timeout(exports.REVOKE_TIMEOUT_MS),
+	        });
+	        await ((_a = response.body) === null || _a === void 0 ? void 0 : _a.cancel());
+	        return response.ok;
+	    }
+	    catch {
+	        return false;
+	    }
+	}
+	exports.revokeRefreshToken = revokeRefreshToken;
+	async function requestTokens(config, grant, options) {
+	    var _a;
+	    const { fetch: fetchFn = fetch, now = Date.now } = options;
+	    let response;
+	    let text;
+	    try {
+	        response = await fetchFn(config.tokenUrl, {
+	            method: 'POST',
+	            // The Eyes token endpoint takes only JSON; a form body gets 415.
+	            headers: { 'content-type': 'application/json', accept: 'application/json' },
+	            body: JSON.stringify({ ...grant, client_id: config.clientId }),
+	            // A redirect would send the code or the refresh token on to a URL nobody checked.
+	            redirect: 'error',
+	            signal: AbortSignal.timeout(exports.REQUEST_TIMEOUT_MS),
+	        });
+	        text = await response.text();
+	    }
+	    catch (cause) {
+	        throw new errors_1.TokenRequestError('network', `Token request to ${config.tokenUrl} failed`, { cause });
+	    }
+	    const status = response.status;
+	    const json = parseJson(text);
+	    // A proxy or a busy server answers with a page, an empty body or its own JSON, not with an OAuth
+	    // error: the grant may still be valid.
+	    if (typeof (json === null || json === void 0 ? void 0 : json.error) !== 'string' && (status >= 500 || status === 408 || status === 429)) {
+	        throw new errors_1.TokenRequestError('network', `Token endpoint is not available (HTTP ${status})`, { status });
+	    }
+	    if (json === undefined) {
+	        throw new errors_1.TokenRequestError('invalid_response', `Token endpoint returned a non-JSON body (HTTP ${status})`, {
+	            status,
+	        });
+	    }
+	    if (!response.ok || typeof json.error === 'string') {
+	        const code = typeof json.error === 'string' ? json.error : 'server_error';
+	        const description = typeof json.error_description === 'string' ? `: ${json.error_description}` : '';
+	        throw new errors_1.TokenRequestError('oauth', `${code}${description} (HTTP ${status})`, { code, status });
+	    }
+	    if (typeof json.access_token !== 'string' || !json.access_token) {
+	        throw new errors_1.TokenRequestError('invalid_response', 'Token response has no access_token', { status });
+	    }
+	    const expiresIn = Number(json.expires_in);
+	    const fromExp = accessTokenExpiry(json.access_token, now());
+	    const accountId = (_a = accessTokenClaims(json.access_token)) === null || _a === void 0 ? void 0 : _a.accountId;
+	    return {
+	        accessToken: json.access_token,
+	        refreshToken: typeof json.refresh_token === 'string' ? json.refresh_token : undefined,
+	        expiresAt: fromExp !== null && fromExp !== void 0 ? fromExp : now() + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : DEFAULT_EXPIRES_IN_SEC) * 1000,
+	        scope: typeof json.scope === 'string' ? json.scope : undefined,
+	        ...(typeof accountId === 'string' && accountId ? { accountId } : {}),
+	    };
+	}
+	/** An exp further away than this is not trusted as a refresh time. */
+	const MAX_EXP_AHEAD_MS = 24 * 60 * 60 * 1000;
+	/**
+	 * The expiry of a JWT access token from its exp claim, in milliseconds, or undefined.
+	 * Read only to know when to refresh: the token response has no expires_in, and the server
+	 * checks the signature.
+	 */
+	function accessTokenExpiry(token, now) {
+	    var _a;
+	    const at = Number((_a = accessTokenClaims(token)) === null || _a === void 0 ? void 0 : _a.exp) * 1000;
+	    return Number.isFinite(at) && at > now && at <= now + MAX_EXP_AHEAD_MS ? at : undefined;
+	}
+	exports.accessTokenExpiry = accessTokenExpiry;
+	/** The payload of a JWT access token, unverified: the server checks the signature. */
+	function accessTokenClaims(token) {
+	    const payload = token.split('.')[1];
+	    if (!payload)
+	        return undefined;
+	    try {
+	        const claims = JSON.parse(buffer_1.Buffer.from(payload, 'base64url').toString('utf8'));
+	        return claims && typeof claims === 'object' ? claims : undefined;
+	    }
+	    catch {
+	        return undefined;
+	    }
+	}
+	exports.accessTokenClaims = accessTokenClaims;
+	function parseJson(text) {
+	    if (!text)
+	        return undefined;
+	    try {
+	        const value = JSON.parse(text);
+	        return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+	    }
+	    catch {
+	        return undefined;
+	    }
+	} 
+} (oauthClient));
 
 var session = {};
 
@@ -438,14 +474,29 @@ var session = {};
 	            ...(tokens.authVersion ? { authVersion: tokens.authVersion } : {}),
 	        };
 	    }
-	    /** Takes the refresh lock, so a refresh that runs now cannot write the tokens back. */
-	    logout() {
-	        const { store } = this.options;
-	        return store.lock(this.serverUrl, async () => {
-	            const unsaved = Boolean(this.unsaved);
+	    /**
+	     * Deletes the sign-in here, then revokes it on the server; without the server it is still deleted.
+	     * Takes the refresh lock, so a refresh that runs now cannot write the tokens back.
+	     */
+	    async logout() {
+	        const { store, config } = this.options;
+	        const { removed, signIns } = await store.lock(this.serverUrl, async () => {
+	            const { unsaved } = this;
+	            const stored = await this.storedSignIns().catch(() => [undefined]);
 	            this.unsaved = undefined;
-	            return (await store.delete(this.serverUrl)) || unsaved;
+	            const deleted = await store.delete(this.serverUrl);
+	            return { removed: deleted || Boolean(unsaved), signIns: unsaved ? [unsaved, ...stored] : stored };
 	        });
+	        const toRevoke = [...new Set(signIns.map(tokens => tokens === null || tokens === void 0 ? void 0 : tokens.refreshToken))];
+	        const confirmed = await Promise.all(toRevoke.map(token => Boolean(token) && (0, oauth_client_1.revokeRefreshToken)(config, token, this.options.fetch)));
+	        return { removed, revoked: confirmed.length > 0 && confirmed.every(Boolean) };
+	    }
+	    async storedSignIns() {
+	        const { store } = this.options;
+	        if (store.getAll)
+	            return store.getAll(this.serverUrl);
+	        const tokens = await store.get(this.serverUrl);
+	        return tokens ? [tokens] : [];
 	    }
 	    /** A token of unknown team (no accountId claim) is taken for any team. */
 	    liveToken(tokens, accountId, minValidityMs, rejected) {
@@ -615,28 +666,126 @@ var signIn = {};
 
 var loopback = {};
 
-var __importDefault$1 = (commonjsGlobal && commonjsGlobal.__importDefault) || function (mod) {
+var pages = {};
+
+/**
+ * Result pages of the local sign-in listener: connected, cancelled and error.
+ * Every value is escaped. No token or key is ever passed in.
+ */
+Object.defineProperty(pages, "__esModule", { value: true });
+pages.renderPage = pages.escapeHtml = void 0;
+// The consent page's list for applitools-mcp; view-only leaves out the last item.
+const VIEW_ONLY_ACCESS = ['Read your profile (name and email)', 'View test results, batches and diffs'];
+const FULL_ACCESS = [...VIEW_ONLY_ACCESS, "Accept, reject and save changes on teams where you're an editor"];
+const VIEW_ONLY_TITLE = 'View only';
+const VIEW_ONLY_BODY = 'On this team you can inspect and review results, but not accept, reject or save changes. Ask a team admin for editor access.';
+const BLOCKED_BODY = 'Your organization is blocked: you can inspect and review results, but not accept, reject or save changes. Contact your Applitools admin.';
+const SUBTITLE = 'Return to your terminal or AI assistant.<br>You can close this window.';
+const RETRY = 'Start the sign-in again from your terminal or your AI assistant.<br>You can close this window.';
+function escapeHtml(text) {
+    return text.replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
+}
+pages.escapeHtml = escapeHtml;
+// The connected block is as wide as its account rows: a fixed 410px left it looking shifted to the left.
+// Sizes and colours from Figma "3 · You're connected" and "4 · Stops and errors". Fonts are not downloaded: the page works offline.
+const STYLE = `*{box-sizing:border-box}
+body{margin:0;background:#fff;color:#262626;font-family:"Source Sans 3","Source Sans Pro",system-ui,-apple-system,"Segoe UI",sans-serif}
+header{height:77px;padding:8px 12px;display:flex;align-items:center;justify-content:center;border-bottom:1px solid #e3e8ee}
+.logo{display:block}
+.slot{padding:10px}
+.content{display:flex;flex-direction:column;align-items:center;padding:96px 0;gap:32px}
+.head{width:600px;max-width:100%;display:flex;flex-direction:column;align-items:center;gap:8px}
+.title{display:flex;align-items:center;gap:8px}
+.title svg{flex:none}
+h1{margin:0;font-family:"Source Sans Pro","Source Sans 3",system-ui,sans-serif;font-weight:700;font-size:24px;line-height:31px;color:#2d477c}
+.sub{margin:0;width:600px;max-width:100%;font-size:16px;line-height:20px;text-align:center;color:#546e7a}
+.form{width:fit-content;min-width:min(320px,100%);max-width:min(410px,100%);display:flex;flex-direction:column;gap:24px}
+.rows{display:flex;flex-direction:column}
+.row{display:flex;gap:16px;padding:8px 0;border-bottom:1px solid #e3e8ee;font-size:14px;line-height:20px}
+.row .k{width:96px;flex:none;color:#546e7a}
+.row .v{flex:1;min-width:0;font-weight:600;overflow-wrap:anywhere}
+.access,.msg{width:0;min-width:100%}
+.access{display:flex;flex-direction:column;gap:12px;font-size:14px;line-height:20px}
+.access h2{margin:0;font-size:14px;line-height:20px;font-weight:600}
+.access ul{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:12px}
+.access li{display:flex;align-items:flex-start;gap:8px}
+.access li svg{flex:none;margin-top:2px}
+.msg{display:flex;gap:12px;padding:16px;background:#f5f7fc;border:1px solid #5c80ca;border-radius:5px}
+.msg .t{display:flex;flex-direction:column;gap:12px}
+.msg b{font-size:16px;line-height:20px;font-weight:600}
+.msg span{font-size:14px;line-height:20px}
+.plain{width:641px;max-width:100%;margin:0;font-size:14px;line-height:20px;text-align:center}
+.env{display:flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:#546e7a}
+.env b{font-weight:600;color:#19847c;text-decoration:underline}`;
+const check = (size) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="11" fill="#1D8E3C"/><path d="M7 12.5l3.2 3.2L17 9" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const INFO = `<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true" style="flex:none"><circle cx="12" cy="12" r="11" fill="#3C5FA6"/><rect x="11" y="10" width="2" height="7" rx="1" fill="#fff"/><circle cx="12" cy="7" r="1.3" fill="#fff"/></svg>`;
+const CROSS = `<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#FF5866"/><path d="M8.5 8.5l7 7m0-7l-7 7" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg>`;
+const GLOBE = `<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="#78909C" stroke-width="1.2"><circle cx="8" cy="8" r="6.4"/><ellipse cx="8" cy="8" rx="2.8" ry="6.4"/><path d="M2 6h12M2 10h12"/></svg>`;
+// Traced from the bitmap logo in Figma.
+const LOGO = `<svg class="logo" width="175" height="34" viewBox="0 0 1752 340" role="img" aria-label="Applitools Eyes"><path fill="#1DA498" d="M381 278c-3-2-3 4-3-82c0-86 0-80 3-81c4-1 8-1 16-1c11 1 10 0 12 6c2 5 2 5 11-1c9-5 9-5 18-7c22-3 45 8 52 26c0 1 1 3 2 4c6 10 8 38 3 56c-5 16-17 30-30 34c-2 1-5 2-6 2c-9 4-29 1-38-5c-13-9-12-11-12 21c0 28 0 27-4 28c-3 1-22 1-24 0zM511 278c-3-1-3 5-3-81c0-89 0-80 5-82c3-1 23-1 25 1c0 0 1 2 2 4c1 5 1 5 12-1c8-5 8-5 16-7c10-1 23 0 30 4c2 1 5 3 7 4c17 9 26 37 23 68c-1 5-1 6-4 13c-12 34-50 46-77 25c-7-6-7-6-7 24c-1 27-1 27-3 28c-2 1-24 1-26 0zM286 236c-18-2-32-14-35-30c-7-39 28-59 69-40c7 3 8 3 8-6c0-22-30-29-52-14c-7 5-9 5-13-3c-7-12-7-14 1-19c3-3 12-7 13-7c1 0 2-1 4-1c21-9 58-4 68 10c11 14 11 14 11 65c0 48 2 42-19 42c-11 0-12 0-13-4c-1-4-2-4-10 0c-12 6-19 8-32 7zM772 236c-11-1-19-7-23-16c-4-6-4-6-4-42c0-39 1-36-12-36c-8 0-8 0-8-12c0-15 0-15 9-16c11 0 11 0 11-16c0-17 0-17 21-16c10 1 10 0 10 18c1 14 0 14 13 14c11 0 12 2 11 17c-1 11-1 11-12 11c-12 0-11-2-12 28c0 37 1 39 16 37c6-1 11 6 11 18c0 8-13 13-31 11zM855 236c-30-5-51-27-53-57c-3-45 31-74 75-66c21 3 41 19 45 35c0 1 1 3 2 5c0 1 1 5 2 8c1 6 2 8 3 7c0 0 3-10 4-13c3-17 22-36 40-41c33-9 64 4 77 33c22 47-21 100-71 88c-18-5-30-12-37-24c-2-2-3-5-4-7c-2-2-4-8-5-13c-1-5-5-15-5-15c-1 0-1 3-2 10c0 2-1 5-2 7c0 1-1 4-2 6c0 1-1 4-2 5c-1 2-3 4-4 6c-10 18-38 29-61 26zM1150 236c-18-2-42-13-42-19c0-4 7-17 10-19c3-1 3-1 7 2c18 11 37 14 48 8c9-4 8-15-2-18c-1 0-3-1-5-1c-2-1-6-2-9-2c-3-1-7-2-8-2c-2-1-4-1-6-2c-12-2-25-10-29-18c-11-21 2-46 26-51c13-3 18-3 29-2c26 4 38 12 33 22c-5 13-8 15-15 10c-18-9-36-10-43-3c-8 8-1 14 21 18c2 0 5 1 7 2c1 0 4 1 7 2c23 6 33 19 31 40c-1 11-9 21-20 27c-3 1-6 2-16 5c-5 1-16 1-24 1zM648 233c-10-1-9 10-9-82c0-78 0-78 1-79c2-3 3-3 15-3c12 0 13 0 14 4c1 2 1 155 0 157c-1 3-6 4-21 3zM694 233c-6-1-5 4-5-59c0-68-2-60 15-60c18 0 16-7 16 59c0 62 0 59-5 60c-2 0-18 0-21 0zM1070 233c-4-1-4 5-4-80c0-95-2-84 16-84c13 0 14 0 15 3c1 2 1 156 0 158c-1 3-21 5-27 3zM311 214c13-3 18-8 17-17c-1-24-46-23-47 1c0 11 16 20 30 16zM447 206c17-8 23-29 15-50c-6-17-33-21-48-8c-5 4-5 3-5 25c0 24 1 26 13 32c9 4 18 4 25 1zM578 206c20-9 25-42 9-58c-13-13-39-10-46 5c-4 7-2 41 3 46c9 8 23 11 34 7zM877 205c20-10 23-41 6-59c-13-13-40-6-46 14c-11 30 14 58 40 45zM1000 207c35-6 27-71-8-68c-10 1-24 10-24 15c0 0-1 2-2 4c-4 8-4 25 0 31c1 1 1 3 2 4c5 11 18 17 32 14zM698 100c-18-6-14-34 5-35c14-1 23 12 18 25c-3 8-14 14-23 10z"/><path fill="#A9A9AB" d="M1371 281c-6 0-7-2-6-10c1-7 1-7 10-7c11 0 21-8 21-17c0 0 1-1 2-3c4-9 4-11-6-33c-1-4-3-9-4-11c-1-3-3-7-4-9c-1-2-2-4-2-5c0-1-1-3-2-5c-1-1-1-3-1-4c0 0-1-1-2-3c0-1-2-4-2-5c-1-2-2-6-4-9c-1-4-2-7-2-7c0 0-1-3-2-5c-4-9-5-11-6-13c0 0-1-2-1-3c-1-2-2-4-2-5c-1-1-1-3-2-4c-5-7 0-10 13-8c3 0 5 1 6 5c1 2 2 4 2 4c0 1 1 3 2 5c3 8 5 13 5 13c1 1 2 5 5 13c2 6 4 10 6 13c0 2 1 5 2 6c2 6 4 10 5 12c0 1 1 3 2 5c0 1 1 3 2 4c0 2 1 3 1 4c0 10 7 10 10 0c1-2 2-4 2-6c1-1 2-3 2-3c0 0 0-2 1-4c2-4 5-12 6-15c0-1 1-2 1-3c1-1 2-3 3-5c1-5 3-10 6-17c2-3 3-7 4-9c1-4 3-7 5-13c1-2 2-4 2-5c3-6 21-7 20-1c0 3-3 10-4 13c-1 1-2 3-2 3c0 1-1 2-1 4c-2 4-4 8-6 13c0 2-1 5-2 6c-1 1-1 2-2 3c0 1-1 3-2 5c-1 2-1 4-1 4c0 0-1 2-2 3c-1 2-1 4-2 5c0 1-1 3-1 4c-1 2-2 3-2 4c0 1-1 3-2 5c-1 1-2 5-3 7c-1 3-3 6-3 8c-1 2-2 4-3 6c0 1-2 4-3 7c-1 2-2 6-3 8c-1 3-2 6-3 7c-1 2-2 4-2 5c-2 5-5 13-10 24c-4 7-13 16-18 17c-1 0-3 0-5 1c-4 1-10 1-16 1zM118 255c0-1 0-2 3-5c8-11 15-26 14-30c0-2-5-6-13-10c-2-1-4-3-5-4c-1 0-4-2-7-3c-2-2-7-4-10-6c-3-2-7-4-9-5c-2-1-6-2-7-3c-9-4-12-6-18-8c-4-2-9-3-11-4c-8-3-8-6-1-8c2-1 3-1 3-1c1-1 2-1 4-2c1 0 4-1 5-2c2-1 4-2 5-2c1 0 6-3 11-5c12-6 11-5 23-11c9-5 10-6 17-10c2-1 5-3 7-4c3-3 6-6 7-7c1-3-5-17-15-31c-2-5-3-7-1-6c5 1 20 14 25 21c4 7 6 7 13 1c23-19 22-19 22-5c1 12 0 14-5 18c-14 9-16 12-13 18c0 1 1 4 2 7c0 2 1 6 1 7c3 11 1 37-4 50c-2 4 0 7 6 12c13 9 13 9 13 22c0 15 0 15-12 4c-2-1-5-3-7-5c-2-1-4-4-6-5c-5-4-6-4-11 2c-8 10-24 23-26 20zM1524 236c-5-1-5-1-12-3c-55-17-53-108 2-119c1 0 4-1 5-1c4-1 14-2 18-1c5 1 13 3 15 4c2 0 3 1 4 1c1 1 4 3 9 7c12 8 21 30 21 48c0 9 5 8-48 8c-51 0-46 0-46 5c1 30 43 46 70 27c8-6 8-6 14 1c4 7-6 15-25 20c-8 3-18 4-27 3zM1633 236c-19-2-40-14-37-22c4-8 7-10 13-5c5 4 9 6 16 9c11 4 27 4 35-1c9-5 13-17 8-24c-5-5-11-8-30-13c-31-7-42-17-41-36c1-31 47-44 80-22c7 5 8 7 4 13c-4 6-5 6-11 1c-14-11-41-13-50-2c-12 13-3 24 23 29c2 0 5 1 5 1c1 0 3 1 6 2c2 0 5 1 6 2c1 0 3 1 5 2c8 2 17 10 19 15c1 2 2 4 2 5c7 13-6 38-22 42c-1 1-3 1-4 2c-6 2-15 3-27 2zM1286 235c-7-1-19-6-24-10c-1-1-3-3-5-4c-1-1-3-2-3-3c-1-1-2-3-3-3c-3-3-8-13-9-17c0-1-1-3-2-5c-12-31 12-75 43-80c2 0 6-1 7-1c17-3 42 7 51 22c6 9 8 15 9 21c0 2 1 4 1 5c2 6 3 16 1 18c-1 2-4 2-48 2c-47 0-45 0-46 3c0 2 2 9 4 15c8 17 27 26 47 22c3-1 5-1 6-1c1 0 9-4 13-7c8-6 9-6 13 0c3 4 3 6 1 9c-5 4-15 10-21 12c-2 0-4 1-6 1c-3 1-25 2-29 1zM143 194c4-9 3-42-1-45c-2-1-2-1-8 3c-7 5-16 10-21 13c-16 7-17 8-4 14c8 4 15 8 23 12c9 6 10 6 11 3zM1331 166c8-2-2-25-13-33c-25-16-56-1-60 28c0 3 0 4 3 5c2 0 68 0 70 0zM1566 166c2-1 2-2 2-6c-6-40-62-45-75-6c-2 8-2 11 1 12c2 0 69 0 72 0z"/></svg>`;
+function layout(title, body, icon = '', sub = '') {
+    const t = escapeHtml(title);
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${t}</title><style>${STYLE}</style></head><body><header>${LOGO}</header><div class="slot"><main class="content"><div class="head"><div class="title">${icon}<h1>${t}</h1></div>${sub}</div>${body}</main></div></body></html>`;
+}
+function renderPage(page) {
+    if (page.kind === 'cancelled') {
+        return layout('Sign-in cancelled', '<p class="plain">You can close this window.</p>', '', '<p class="sub">Nothing was shared with Applitools MCP.</p>');
+    }
+    // For a callback that is not of the waiting sign-in: "start again" here would cancel that one.
+    if (page.kind === 'refused') {
+        return layout("This link can't be used", '<p class="plain">Use the sign-in link that your terminal or AI assistant shows.<br>You can close this window.</p>');
+    }
+    if (page.kind === 'expired') {
+        return layout('This sign-in link is no longer valid', `<p class="plain">If you're not connected yet, start sign-in again from your AI assistant or terminal.<br>You can close this tab.</p>`);
+    }
+    if (page.kind === 'error') {
+        const server = page.serverUrl
+            ? `<div class="env">${GLOBE}<span>Connecting to <b>${escapeHtml(hostOf(page.serverUrl))}</b></span></div>`
+            : '';
+        return layout('Sign-in failed', `<p class="plain">${RETRY}</p>${server}`, CROSS);
+    }
+    const viewOnly = page.access !== 'full';
+    const list = (viewOnly ? VIEW_ONLY_ACCESS : FULL_ACCESS)
+        .map(item => `<li>${check(16)}<span>${escapeHtml(item)}</span></li>`)
+        .join('');
+    const rows = [
+        page.email
+            ? `<div class="row"><span class="k">Account</span><span class="v">${escapeHtml(page.email)}</span></div>`
+            : '',
+        `<div class="row"><span class="k">Server</span><span class="v">${escapeHtml(hostOf(page.serverUrl))}</span></div>`,
+    ].join('');
+    const notice = viewOnly
+        ? `<div class="msg" role="note">${INFO}<div class="t"><b>${VIEW_ONLY_TITLE}</b><span>${page.access === 'blocked' ? BLOCKED_BODY : VIEW_ONLY_BODY}</span></div></div>`
+        : '';
+    const sub = `<p class="sub">${SUBTITLE}</p>`;
+    return layout("You're connected", `<div class="form"><div class="rows">${rows}</div><div class="access"><h2>Applitools MCP can:</h2><ul>${list}</ul></div>${notice}</div>`, check(24), sub);
+}
+pages.renderPage = renderPage;
+function hostOf(serverUrl) {
+    try {
+        return new URL(serverUrl).host || serverUrl;
+    }
+    catch {
+        return serverUrl;
+    }
+}
+
+var __importDefault = (commonjsGlobal && commonjsGlobal.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(loopback, "__esModule", { value: true });
 loopback.startLoopbackListener = void 0;
 const buffer_1$1 = require$$0$1;
-const crypto_1$3 = crypto;
-const http_1 = __importDefault$1(require$$2$1);
+const crypto_1$1 = crypto;
+const http_1 = __importDefault(require$$2$1);
+const pages_1 = pages;
 const CALLBACK_PATH = '/callback';
-function escapeHtml(text) {
-    return text.replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
-}
-function page(title, text) {
-    const t = escapeHtml(title);
-    return `<!doctype html><html><head><meta charset="utf-8"><title>${t}</title></head><body><h1>${t}</h1><p>${escapeHtml(text)}</p></body></html>`;
-}
 function sameValue(actual, expected) {
     if (actual === null)
         return false;
     const a = buffer_1$1.Buffer.from(actual);
     const b = buffer_1$1.Buffer.from(expected);
-    return a.length === b.length && (0, crypto_1$3.timingSafeEqual)(a, b);
+    return a.length === b.length && (0, crypto_1$1.timingSafeEqual)(a, b);
 }
 /**
  * Starts a one-shot HTTP listener on 127.0.0.1 for the OAuth redirect (RFC 8252).
@@ -652,7 +801,25 @@ async function startLoopbackListener(options) {
     const result = new Promise(resolve => {
         settle = resolve;
     });
-    const html = (res, status, title, text) => res.writeHead(status, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(page(title, text));
+    const refuse = (res) => res.writeHead(400, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end((0, pages_1.renderPage)({ kind: 'refused' }));
+    // Tabs with a valid callback wait here for the page close() gets. A reload makes a second one.
+    const waiting = new Set();
+    // Pages being written; close() waits for them, so destroying the sockets does not cut a page.
+    const writing = new Set();
+    let finalPage;
+    const send = (res, page) => {
+        const done = new Promise(resolve => res.once('close', () => resolve()).once('finish', () => resolve()));
+        writing.add(done);
+        void done.then(() => writing.delete(done));
+        res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end((0, pages_1.renderPage)(page));
+    };
+    const answer = (res) => {
+        if (finalPage)
+            return send(res, finalPage);
+        waiting.add(res);
+        // The user closed the tab: nobody is left to answer.
+        res.once('close', () => waiting.delete(res));
+    };
     const server = http_1.default.createServer((req, res) => {
         var _a, _b, _c;
         try {
@@ -666,32 +833,34 @@ async function startLoopbackListener(options) {
                 return;
             }
             if (!sameValue(url.searchParams.get('state'), options.expectedState)) {
-                html(res, 400, 'Invalid request', 'The sign-in state does not match.');
+                refuse(res);
                 return;
             }
             const iss = (_b = url.searchParams.get('iss')) !== null && _b !== void 0 ? _b : undefined;
             const error = url.searchParams.get('error');
             const code = url.searchParams.get('code');
-            if (error) {
-                html(res, 200, 'Sign-in stopped', 'You can close this tab and return to your terminal.');
-                settle({ type: 'error', error, description: (_c = url.searchParams.get('error_description')) !== null && _c !== void 0 ? _c : undefined, iss });
-            }
-            else if (code) {
-                // The issuer check and the code exchange are still to come, so the page does not say "signed in".
-                html(res, 200, 'Almost done', 'You can close this tab and return to where you started the sign-in.');
-                settle({ type: 'code', code, iss });
+            if (error || code) {
+                // The tab waits for the result: the page is sent after the issuer check and the code exchange.
+                answer(res);
+                if (error)
+                    settle({ type: 'error', error, description: (_c = url.searchParams.get('error_description')) !== null && _c !== void 0 ? _c : undefined, iss });
+                else
+                    settle({ type: 'code', code: code, iss });
             }
             else {
-                html(res, 400, 'Invalid request', 'The callback has no code.');
+                refuse(res);
             }
         }
         catch {
             res.writeHead(400, { 'content-type': 'text/plain' }).end('Bad request');
         }
     });
+    let expired = false;
     const sockets = new Set();
     server.on('connection', socket => {
         sockets.add(socket);
+        if (expired)
+            socket.unref();
         socket.once('close', () => sockets.delete(socket));
     });
     await new Promise((resolve, reject) => {
@@ -702,14 +871,33 @@ async function startLoopbackListener(options) {
     // An error after listen (for example a socket error) must not crash the process.
     server.on('error', () => settle({ type: 'error', error: 'listener_error' }));
     const timer = setTimeout(() => settle({ type: 'timeout' }), options.timeoutMs);
-    const close = () => new Promise(resolve => {
+    const sendToWaiting = async (page) => {
         clearTimeout(timer);
-        server.close(() => resolve());
-        // keep-alive connections would hold close() open (closeAllConnections needs Node 18.2)
+        finalPage = page;
+        for (const res of waiting)
+            send(res, page);
+        waiting.clear();
+        while (writing.size)
+            await Promise.all(writing);
+    };
+    const expire = async (page) => {
+        await sendToWaiting(page);
+        expired = true;
+        finalPage = { kind: 'expired' };
+        server.unref();
         for (const socket of sockets)
-            socket.destroy();
-    });
-    return { redirectUri: `http://${host}:${port}${CALLBACK_PATH}`, result, close };
+            socket.unref();
+    };
+    const close = async (page) => {
+        await sendToWaiting(page);
+        await new Promise(resolve => {
+            server.close(() => resolve());
+            // keep-alive connections would hold close() open (closeAllConnections needs Node 18.2)
+            for (const socket of sockets)
+                socket.destroy();
+        });
+    };
+    return { redirectUri: `http://${host}:${port}${CALLBACK_PATH}`, result, expire, close };
 }
 loopback.startLoopbackListener = startLoopbackListener;
 
@@ -717,23 +905,23 @@ var pkce = {};
 
 Object.defineProperty(pkce, "__esModule", { value: true });
 pkce.createState = pkce.createCodeChallenge = pkce.createCodeVerifier = void 0;
-const crypto_1$2 = crypto;
+const crypto_1 = crypto;
 function base64url(buffer) {
     return buffer.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 /** RFC 7636 code verifier: 32 random bytes, 43 characters. */
 function createCodeVerifier() {
-    return base64url((0, crypto_1$2.randomBytes)(32));
+    return base64url((0, crypto_1.randomBytes)(32));
 }
 pkce.createCodeVerifier = createCodeVerifier;
 /** RFC 7636 S256 code challenge. */
 function createCodeChallenge(verifier) {
-    return base64url((0, crypto_1$2.createHash)('sha256').update(verifier).digest());
+    return base64url((0, crypto_1.createHash)('sha256').update(verifier).digest());
 }
 pkce.createCodeChallenge = createCodeChallenge;
 /** Random value that ties the callback to the request that started it. */
 function createState() {
-    return base64url((0, crypto_1$2.randomBytes)(16));
+    return base64url((0, crypto_1.randomBytes)(16));
 }
 pkce.createState = createState;
 
@@ -746,7 +934,7 @@ version$1.AUTH_VERSION = '0.1.0';
 
 (function (exports) {
 	Object.defineProperty(exports, "__esModule", { value: true });
-	exports.checkIssuer = exports.startSignIn = exports.DEFAULT_SIGN_IN_TIMEOUT_MS = void 0;
+	exports.checkIssuer = exports.startSignIn = exports.PAGE_ACCESS_TIMEOUT_MS = exports.DEFAULT_SIGN_IN_TIMEOUT_MS = void 0;
 	const config_1 = config;
 	const errors_1 = errors;
 	const loopback_1 = loopback;
@@ -754,9 +942,13 @@ version$1.AUTH_VERSION = '0.1.0';
 	const pkce_1 = pkce;
 	const version_1 = version$1;
 	exports.DEFAULT_SIGN_IN_TIMEOUT_MS = 10 * 60000;
+	/** The browser tab waits at most this long for pageAccess before it gets its page. */
+	exports.PAGE_ACCESS_TIMEOUT_MS = 3000;
 	/** Error codes the authorization server may put on the redirect. The last one is not confirmed. */
 	const KNOWN_ERRORS = ['access_denied', 'account_not_found'];
 	let running;
+	/** The listener of the last ended flow: the server still accepts its link, so a late tab must get an answer. */
+	let ended;
 	/**
 	 * Starts an authorization code flow with PKCE S256 and a loopback redirect (RFC 8252).
 	 * One flow runs at a time: a new one cancels the one that is still waiting.
@@ -764,6 +956,8 @@ version$1.AUTH_VERSION = '0.1.0';
 	async function startSignIn(options) {
 	    var _a;
 	    running === null || running === void 0 ? void 0 : running.cancel();
+	    void (ended === null || ended === void 0 ? void 0 : ended.close({ kind: 'expired' }));
+	    ended = undefined;
 	    const { config, store } = options;
 	    let cancelled = false;
 	    let cancel = () => undefined;
@@ -788,6 +982,7 @@ version$1.AUTH_VERSION = '0.1.0';
 	    });
 	    const complete = async () => {
 	        var _a, _b;
+	        let page = { kind: 'error', serverUrl: config.serverUrl };
 	        try {
 	            const callback = await Promise.race([listener.result, cancellation]);
 	            if (callback.type === 'cancelled')
@@ -802,16 +997,38 @@ version$1.AUTH_VERSION = '0.1.0';
 	                throw new errors_1.SignInError(reason, (_b = callback.description) !== null && _b !== void 0 ? _b : callback.error);
 	            }
 	            const tokens = await (0, oauth_client_1.exchangeCode)(config, { code: callback.code, codeVerifier, redirectUri: listener.redirectUri }, { fetch: options.fetch, now: options.now });
+	            // A cancel does not wait for the lookup, and wins over a disabled team.
+	            const access = await Promise.race([
+	                cancellation.then(() => undefined),
+	                accessFor(tokens.accessToken, options.pageAccess),
+	            ]);
+	            if (!access || cancelled)
+	                throw new errors_1.SignInError('cancelled');
+	            if (access === 'none')
+	                throw new errors_1.SignInError('team_disabled');
 	            // Checked again under the lock: a cancel may come while the lock is taken.
 	            await store.lock(config.serverUrl, async () => {
 	                if (cancelled)
 	                    throw new errors_1.SignInError('cancelled');
 	                await store.set(config.serverUrl, { ...tokens, authVersion: version_1.AUTH_VERSION });
 	            });
+	            const claims = (0, oauth_client_1.accessTokenClaims)(tokens.accessToken);
+	            const email = typeof (claims === null || claims === void 0 ? void 0 : claims.email) === 'string' ? claims.email : undefined;
+	            page = { kind: 'connected', email, serverUrl: config.serverUrl, access };
 	            return { serverUrl: config.serverUrl, expiresAt: tokens.expiresAt, scope: tokens.scope };
 	        }
+	        catch (error) {
+	            if (isCancelled(error))
+	                page = { kind: 'cancelled' };
+	            throw error;
+	        }
 	        finally {
-	            await listener.close();
+	            if (cancelled || running !== registered)
+	                await listener.close(page);
+	            else {
+	                ended = listener;
+	                await listener.expire(page);
+	            }
 	            if (running === registered)
 	                running = undefined;
 	        }
@@ -847,304 +1064,578 @@ version$1.AUTH_VERSION = '0.1.0';
 	    }
 	    return got === expected ? undefined : `expected ${expected}, the redirect came from ${got}`;
 	}
-	exports.checkIssuer = checkIssuer; 
+	exports.checkIssuer = checkIssuer;
+	/** The user declined or the caller cancelled. `NO_ACCOUNT` is not a Decline: the user has no team to sign in to. */
+	function isCancelled(error) {
+	    if (!(error instanceof errors_1.SignInError))
+	        return false;
+	    return error.reason === 'cancelled' || (error.reason === 'access_denied' && error.detail !== errors_1.NO_ACCOUNT);
+	}
+	async function accessFor(token, pageAccess) {
+	    var _a;
+	    if (!pageAccess)
+	        return 'full';
+	    let timer;
+	    const timeout = new Promise(resolve => {
+	        timer = setTimeout(() => resolve(undefined), exports.PAGE_ACCESS_TIMEOUT_MS);
+	    });
+	    try {
+	        return (_a = (await Promise.race([pageAccess(token).catch(() => undefined), timeout]))) !== null && _a !== void 0 ? _a : 'full';
+	    }
+	    finally {
+	        clearTimeout(timer);
+	    }
+	} 
 } (signIn));
+
+var keychainStore = {};
 
 var tokenStore = {};
 
 var fileLock = {};
 
-Object.defineProperty(fileLock, "__esModule", { value: true });
-fileLock.withFileLock = fileLock.breakLock = fileLock.ownerGone = void 0;
-const crypto_1$1 = crypto;
-const promises_1$1 = require$$2;
-const os_1 = os;
-const errors_1$1 = errors;
-const DEFAULT_TIMING = { staleMs: 30000, heartbeatMs: 5000 };
-const RETRY_MS = 50;
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-/** Windows answers these while another process has the lock file open or is deleting it: try again. */
-const BUSY = ['EPERM', 'EBUSY'];
-const isBusyOrGone = (error) => { var _a; return ['ENOENT', ...BUSY].includes((_a = (0, errors_1$1.errnoCode)(error)) !== null && _a !== void 0 ? _a : ''); };
-/** The owner line: pid, host and a random id. The host tells whether the pid can be checked here. */
-function ownerLine() {
-    return `${process.pid} ${(0, os_1.hostname)()} ${(0, crypto_1$1.randomBytes)(8).toString('hex')}\n`;
-}
-async function tryCreate(lockPath, owner) {
-    var _a;
-    let handle;
-    try {
-        handle = await (0, promises_1$1.open)(lockPath, 'wx', 0o600);
-    }
-    catch (error) {
-        if (['EEXIST', ...BUSY].includes((_a = (0, errors_1$1.errnoCode)(error)) !== null && _a !== void 0 ? _a : ''))
-            return false;
-        throw new errors_1$1.TokenStorageError(`Cannot create the lock file ${lockPath}`, { cause: error });
-    }
-    try {
-        await handle.writeFile(owner);
-    }
-    catch (error) {
-        // A lock with no owner would hold every waiter until it is stale: remove it.
-        await handle.close().catch(() => undefined);
-        await (0, promises_1$1.unlink)(lockPath).catch(() => undefined);
-        throw new errors_1$1.TokenStorageError(`Cannot write the lock file ${lockPath}`, { cause: error });
-    }
-    await handle.close();
-    return true;
-}
-/**
- * Whether the process that wrote the lock is gone. Only a lock written on this host is checked: a
- * pid from another host, or from a container sharing the folder, means nothing here, so such a lock
- * goes only by its age. A process of another user answers EPERM: it lives.
- */
-function ownerGone(content) {
-    const [pidText, host] = content.trim().split(' ');
-    if (host !== (0, os_1.hostname)())
-        return false;
-    const pid = Number(pidText);
-    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid)
-        return false;
-    try {
-        process.kill(pid, 0);
-        return false;
-    }
-    catch (error) {
-        return (0, errors_1$1.errnoCode)(error) === 'ESRCH';
-    }
-}
-fileLock.ownerGone = ownerGone;
-const graveOf = (lockPath) => `${lockPath}.${(0, crypto_1$1.randomBytes)(6).toString('hex')}.stale`;
-/**
- * Moves the lock aside, so only one waiter takes a given lock file, then checks what it took. When
- * it is not the lock judged stale (another waiter broke that one and took a new lock meanwhile), or
- * that lock is no longer stale, it is put back.
- */
-async function breakLock(lockPath, judged, staleMs) {
-    const grave = graveOf(lockPath);
-    try {
-        await (0, promises_1$1.rename)(lockPath, grave);
-    }
-    catch (error) {
-        if (isBusyOrGone(error))
-            return; // another waiter broke it first
-        throw error;
-    }
-    try {
-        const taken = await (0, promises_1$1.readFile)(grave, 'utf8');
-        const stale = taken === judged && (ownerGone(taken) || Date.now() - (await (0, promises_1$1.stat)(grave)).mtimeMs > staleMs);
-        // A live lock goes back. Known gap: a third process can create the lock before the link.
-        if (!stale)
-            await (0, promises_1$1.link)(grave, lockPath).catch(() => undefined);
-    }
-    finally {
-        await (0, promises_1$1.unlink)(grave).catch(() => undefined);
-    }
-}
-fileLock.breakLock = breakLock;
-/** Removes a lock not touched for staleMs, or at once when its owner process on this host is gone. */
-async function removeIfStale(lockPath, staleMs) {
-    try {
-        const judged = await (0, promises_1$1.readFile)(lockPath, 'utf8');
-        const stale = ownerGone(judged) || Date.now() - (await (0, promises_1$1.stat)(lockPath)).mtimeMs > staleMs;
-        if (stale)
-            await breakLock(lockPath, judged, staleMs);
-    }
-    catch (error) {
-        if (!isBusyOrGone(error)) {
-            throw new errors_1$1.TokenStorageError(`Cannot remove the stale lock file ${lockPath}`, { cause: error });
-        }
-    }
-}
-/** Removes the lock only when it is still ours: a waiter may have taken it over as stale. */
-async function release(lockPath, owner) {
-    const grave = graveOf(lockPath);
-    try {
-        await (0, promises_1$1.rename)(lockPath, grave);
-    }
-    catch {
-        return;
-    }
-    try {
-        if ((await (0, promises_1$1.readFile)(grave, 'utf8')) !== owner)
-            await (0, promises_1$1.link)(grave, lockPath).catch(() => undefined);
-    }
-    finally {
-        await (0, promises_1$1.unlink)(grave).catch(() => undefined);
-    }
-}
-/**
- * Runs fn while this process holds lockPath, created with O_EXCL.
- *
- * The holder touches the lock while fn runs, a stale lock is moved aside before it is checked, and a
- * pid is trusted only on the host that wrote it. Two holders are still possible after a suspend
- * longer than staleMs, or in the short gap of breakLock. Then one refresh token can be sent twice,
- * and a server that refuses a reused refresh token ends the sign-in.
- */
-async function withFileLock(lockPath, fn, timing = DEFAULT_TIMING) {
-    // A waiter gives up later than staleMs, so it outlives a holder that crashed.
-    const deadline = Date.now() + timing.staleMs + 5000;
-    const owner = ownerLine();
-    while (!(await tryCreate(lockPath, owner))) {
-        if (Date.now() > deadline)
-            throw new errors_1$1.TokenStorageError(`Timed out waiting for ${lockPath}`);
-        await removeIfStale(lockPath, timing.staleMs);
-        await sleep(RETRY_MS);
-    }
-    const heartbeat = setInterval(() => {
-        const now = new Date();
-        (0, promises_1$1.utimes)(lockPath, now, now).catch(() => undefined);
-    }, timing.heartbeatMs);
-    heartbeat.unref();
-    try {
-        return await fn();
-    }
-    finally {
-        clearInterval(heartbeat);
-        await release(lockPath, owner);
-    }
-}
-fileLock.withFileLock = withFileLock;
+(function (exports) {
+	Object.defineProperty(exports, "__esModule", { value: true });
+	exports.withFileLock = exports.breakLock = exports.ownerGone = exports.DEFAULT_TIMING = void 0;
+	const crypto_1 = crypto;
+	const promises_1 = require$$2;
+	const os_1 = os;
+	const errors_1 = errors;
+	exports.DEFAULT_TIMING = { staleMs: 30000, heartbeatMs: 5000 };
+	const RETRY_MS = 50;
+	const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+	/** Windows answers these while another process has the lock file open or is deleting it: try again. */
+	const BUSY = ['EPERM', 'EBUSY'];
+	const isBusyOrGone = (error) => { var _a; return ['ENOENT', ...BUSY].includes((_a = (0, errors_1.errnoCode)(error)) !== null && _a !== void 0 ? _a : ''); };
+	/** The owner line: pid, host and a random id. The host tells whether the pid can be checked here. */
+	function ownerLine() {
+	    return `${process.pid} ${(0, os_1.hostname)()} ${(0, crypto_1.randomBytes)(8).toString('hex')}\n`;
+	}
+	async function tryCreate(lockPath, owner) {
+	    var _a;
+	    let handle;
+	    try {
+	        handle = await (0, promises_1.open)(lockPath, 'wx', 0o600);
+	    }
+	    catch (error) {
+	        if (['EEXIST', ...BUSY].includes((_a = (0, errors_1.errnoCode)(error)) !== null && _a !== void 0 ? _a : ''))
+	            return false;
+	        throw new errors_1.TokenStorageError(`Cannot create the lock file ${lockPath}`, { cause: error });
+	    }
+	    try {
+	        await handle.writeFile(owner);
+	    }
+	    catch (error) {
+	        // A lock with no owner would hold every waiter until it is stale: remove it.
+	        await handle.close().catch(() => undefined);
+	        await (0, promises_1.unlink)(lockPath).catch(() => undefined);
+	        throw new errors_1.TokenStorageError(`Cannot write the lock file ${lockPath}`, { cause: error });
+	    }
+	    await handle.close();
+	    return true;
+	}
+	/**
+	 * Whether the process that wrote the lock is gone. Only a lock written on this host is checked: a
+	 * pid from another host, or from a container sharing the folder, means nothing here, so such a lock
+	 * goes only by its age. A process of another user answers EPERM: it lives.
+	 */
+	function ownerGone(content) {
+	    const [pidText, host] = content.trim().split(' ');
+	    if (host !== (0, os_1.hostname)())
+	        return false;
+	    const pid = Number(pidText);
+	    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid)
+	        return false;
+	    try {
+	        process.kill(pid, 0);
+	        return false;
+	    }
+	    catch (error) {
+	        return (0, errors_1.errnoCode)(error) === 'ESRCH';
+	    }
+	}
+	exports.ownerGone = ownerGone;
+	const graveOf = (lockPath) => `${lockPath}.${(0, crypto_1.randomBytes)(6).toString('hex')}.stale`;
+	/**
+	 * Moves the lock aside, so only one waiter takes a given lock file, then checks what it took. When
+	 * it is not the lock judged stale (another waiter broke that one and took a new lock meanwhile), or
+	 * that lock is no longer stale, it is put back.
+	 */
+	async function breakLock(lockPath, judged, staleMs) {
+	    const grave = graveOf(lockPath);
+	    try {
+	        await (0, promises_1.rename)(lockPath, grave);
+	    }
+	    catch (error) {
+	        if (isBusyOrGone(error))
+	            return; // another waiter broke it first
+	        throw error;
+	    }
+	    try {
+	        const taken = await (0, promises_1.readFile)(grave, 'utf8');
+	        const stale = taken === judged && (ownerGone(taken) || Date.now() - (await (0, promises_1.stat)(grave)).mtimeMs > staleMs);
+	        // A live lock goes back. Known gap: a third process can create the lock before the link.
+	        if (!stale)
+	            await (0, promises_1.link)(grave, lockPath).catch(() => undefined);
+	    }
+	    finally {
+	        await (0, promises_1.unlink)(grave).catch(() => undefined);
+	    }
+	}
+	exports.breakLock = breakLock;
+	/** Removes a lock not touched for staleMs, or at once when its owner process on this host is gone. */
+	async function removeIfStale(lockPath, staleMs) {
+	    try {
+	        const judged = await (0, promises_1.readFile)(lockPath, 'utf8');
+	        const stale = ownerGone(judged) || Date.now() - (await (0, promises_1.stat)(lockPath)).mtimeMs > staleMs;
+	        if (stale)
+	            await breakLock(lockPath, judged, staleMs);
+	    }
+	    catch (error) {
+	        if (!isBusyOrGone(error)) {
+	            throw new errors_1.TokenStorageError(`Cannot remove the stale lock file ${lockPath}`, { cause: error });
+	        }
+	    }
+	}
+	/** Removes the lock only when it is still ours: a waiter may have taken it over as stale. */
+	async function release(lockPath, owner) {
+	    const grave = graveOf(lockPath);
+	    try {
+	        await (0, promises_1.rename)(lockPath, grave);
+	    }
+	    catch {
+	        return;
+	    }
+	    try {
+	        if ((await (0, promises_1.readFile)(grave, 'utf8')) !== owner)
+	            await (0, promises_1.link)(grave, lockPath).catch(() => undefined);
+	    }
+	    finally {
+	        await (0, promises_1.unlink)(grave).catch(() => undefined);
+	    }
+	}
+	/**
+	 * Runs fn while this process holds lockPath, created with O_EXCL.
+	 *
+	 * The holder touches the lock while fn runs, a stale lock is moved aside before it is checked, and a
+	 * pid is trusted only on the host that wrote it. Two holders are still possible after a suspend
+	 * longer than staleMs, or in the short gap of breakLock. Then one refresh token can be sent twice,
+	 * and a server that refuses a reused refresh token ends the sign-in.
+	 */
+	async function withFileLock(lockPath, fn, timing = exports.DEFAULT_TIMING) {
+	    // A waiter gives up later than staleMs, so it outlives a holder that crashed.
+	    const deadline = Date.now() + timing.staleMs + 5000;
+	    const owner = ownerLine();
+	    while (!(await tryCreate(lockPath, owner))) {
+	        if (Date.now() > deadline)
+	            throw new errors_1.TokenStorageError(`Timed out waiting for ${lockPath}`);
+	        await removeIfStale(lockPath, timing.staleMs);
+	        await sleep(RETRY_MS);
+	    }
+	    const heartbeat = setInterval(() => {
+	        const now = new Date();
+	        (0, promises_1.utimes)(lockPath, now, now).catch(() => undefined);
+	    }, timing.heartbeatMs);
+	    heartbeat.unref();
+	    try {
+	        return await fn();
+	    }
+	    finally {
+	        clearInterval(heartbeat);
+	        await release(lockPath, owner);
+	    }
+	}
+	exports.withFileLock = withFileLock; 
+} (fileLock));
 
-var __importDefault = (commonjsGlobal && commonjsGlobal.__importDefault) || function (mod) {
-    return (mod && mod.__esModule) ? mod : { "default": mod };
-};
-Object.defineProperty(tokenStore, "__esModule", { value: true });
-tokenStore.FileTokenStore = void 0;
+(function (exports) {
+	var __importDefault = (commonjsGlobal && commonjsGlobal.__importDefault) || function (mod) {
+	    return (mod && mod.__esModule) ? mod : { "default": mod };
+	};
+	Object.defineProperty(exports, "__esModule", { value: true });
+	exports.FileTokenStore = exports.parseEntry = exports.parseTeamToken = void 0;
+	const buffer_1 = require$$0$1;
+	const crypto_1 = crypto;
+	const promises_1 = require$$2;
+	const path_1 = __importDefault(path);
+	const errors_1 = errors;
+	const file_lock_1 = fileLock;
+	/**
+	 * On Windows a rename fails while another process has the target open, and a read fails while
+	 * another process renames it, so both are tried again.
+	 */
+	async function retryBusy(fn, codes = ['EPERM', 'EACCES', 'EBUSY']) {
+	    var _a;
+	    for (let attempt = 0;; attempt++) {
+	        try {
+	            return await fn();
+	        }
+	        catch (error) {
+	            if (attempt === 9 || !codes.includes((_a = (0, errors_1.errnoCode)(error)) !== null && _a !== void 0 ? _a : ''))
+	                throw error;
+	            await new Promise(resolve => setTimeout(resolve, 20 * (attempt + 1)));
+	        }
+	    }
+	}
+	function parseJson(raw, isValid) {
+	    try {
+	        const value = JSON.parse(raw);
+	        return isValid(value) ? value : undefined;
+	    }
+	    catch {
+	        return undefined;
+	    }
+	}
+	const isToken = (value) => typeof (value === null || value === void 0 ? void 0 : value.accessToken) === 'string' && Number.isFinite(value.expiresAt);
+	const parseTeamToken = (raw) => parseJson(raw, isToken);
+	exports.parseTeamToken = parseTeamToken;
+	const parseEntry = (raw) => parseJson(raw, value => typeof (value === null || value === void 0 ? void 0 : value.serverUrl) === 'string' && isToken(value.tokens));
+	exports.parseEntry = parseEntry;
+	/**
+	 * Keeps one JSON file per server in <dir>/tokens (files 0600, folder 0700).
+	 * A write goes to a temporary file and is renamed, so a reader sees the old or the new file,
+	 * never half of one; the data is flushed to disk before the rename. A file that cannot be parsed
+	 * reads as signed out and is replaced on the next sign-in. A crash between write and rename can
+	 * leave a *.tmp file behind with the newest pair; it is not read, and delete() removes it.
+	 * File modes do not restrict access on Windows.
+	 */
+	class FileTokenStore {
+	    /**
+	     * lockStaleMs: how long a lock may go untouched before a waiter removes it (default: 30 seconds);
+	     * a waiter gives up 5 seconds later. For a store whose work under the lock takes longer.
+	     */
+	    constructor(authDir, lockStaleMs) {
+	        this.lockStaleMs = lockStaleMs;
+	        this.dir = path_1.default.join(authDir, 'tokens');
+	    }
+	    async get(serverUrl) {
+	        const file = this.fileOf(serverUrl);
+	        let raw;
+	        try {
+	            // EACCES is not retried here: on a read it means no permission.
+	            raw = await retryBusy(() => (0, promises_1.readFile)(file, 'utf8'), ['EPERM', 'EBUSY']);
+	        }
+	        catch (error) {
+	            if ((0, errors_1.errnoCode)(error) === 'ENOENT')
+	                return undefined;
+	            throw new errors_1.TokenStorageError(`Cannot read ${file}`, { cause: error });
+	        }
+	        const entry = (0, exports.parseEntry)(raw);
+	        return (entry === null || entry === void 0 ? void 0 : entry.serverUrl) === serverUrl ? entry.tokens : undefined;
+	    }
+	    async set(serverUrl, tokens) {
+	        await this.ensureDir();
+	        const file = this.fileOf(serverUrl);
+	        const temp = `${file}.${(0, crypto_1.randomBytes)(6).toString('hex')}.tmp`;
+	        const entry = { serverUrl, tokens };
+	        try {
+	            const handle = await (0, promises_1.open)(temp, 'wx', 0o600);
+	            try {
+	                await handle.writeFile(JSON.stringify(entry, null, 2));
+	                // Without it a power loss can leave an empty file, and the old refresh token is already spent.
+	                await handle.sync();
+	            }
+	            finally {
+	                await handle.close();
+	            }
+	            await retryBusy(() => (0, promises_1.rename)(temp, file));
+	        }
+	        catch (error) {
+	            await (0, promises_1.rm)(temp, { force: true });
+	            throw new errors_1.TokenStorageError(`Cannot write ${file}`, { cause: error });
+	        }
+	    }
+	    async delete(serverUrl) {
+	        // A *.tmp file left by a crash holds a refresh token too.
+	        const prefix = `${path_1.default.basename(this.fileOf(serverUrl))}.`;
+	        const names = await (0, promises_1.readdir)(this.dir).catch(() => []);
+	        for (const name of names) {
+	            if (name.startsWith(prefix) && name.endsWith('.tmp'))
+	                await (0, promises_1.rm)(path_1.default.join(this.dir, name), { force: true });
+	        }
+	        try {
+	            await retryBusy(() => (0, promises_1.unlink)(this.fileOf(serverUrl)));
+	            return true;
+	        }
+	        catch (error) {
+	            if ((0, errors_1.errnoCode)(error) === 'ENOENT')
+	                return false;
+	            throw new errors_1.TokenStorageError(`Cannot delete ${this.fileOf(serverUrl)}`, { cause: error });
+	        }
+	    }
+	    async lock(serverUrl, fn) {
+	        var _a;
+	        await this.ensureDir();
+	        return (0, file_lock_1.withFileLock)(`${this.baseOf(serverUrl)}.lock`, fn, {
+	            ...file_lock_1.DEFAULT_TIMING,
+	            staleMs: (_a = this.lockStaleMs) !== null && _a !== void 0 ? _a : file_lock_1.DEFAULT_TIMING.staleMs,
+	        });
+	    }
+	    async location(serverUrl) {
+	        return { kind: 'file', path: this.fileOf(serverUrl) };
+	    }
+	    baseOf(serverUrl) {
+	        // The server origin in base64url: a safe file name that maps back to the server.
+	        return path_1.default.join(this.dir, buffer_1.Buffer.from(serverUrl).toString('base64url'));
+	    }
+	    fileOf(serverUrl) {
+	        return `${this.baseOf(serverUrl)}.json`;
+	    }
+	    async ensureDir() {
+	        try {
+	            await (0, promises_1.mkdir)(this.dir, { recursive: true, mode: 0o700 });
+	            // mkdir does not change a folder that exists already.
+	            if (process.platform !== 'win32')
+	                await (0, promises_1.chmod)(this.dir, 0o700);
+	        }
+	        catch (error) {
+	            throw new errors_1.TokenStorageError(`Cannot use the token folder ${this.dir}`, { cause: error });
+	        }
+	    }
+	}
+	exports.FileTokenStore = FileTokenStore; 
+} (tokenStore));
+
+Object.defineProperty(keychainStore, "__esModule", { value: true });
+keychainStore.KeychainTokenStore = keychainStore.keychainLockStaleMs = void 0;
 const buffer_1 = require$$0$1;
-const crypto_1 = crypto;
-const promises_1 = require$$2;
-const path_1 = __importDefault(path);
 const errors_1 = errors;
-const file_lock_1 = fileLock;
+const oauth_client_1 = oauthClient;
+const token_store_1 = tokenStore;
+/** Linux would otherwise fall back to the kernel keyring, which loses the sign-in at reboot. */
+const ENTRY_OPTIONS = { linux: { store: 'secret-service' } };
+const KEYCHAIN_TIMEOUT_MS = 3000;
 /**
- * On Windows a rename fails while another process has the target open, and a read fails while
- * another process renames it, so both are tried again.
+ * How long a lock may go untouched before a waiter takes it as left by a crashed process. The holder
+ * touches it every 5 seconds, so the time only matters for a holder that stopped: the two token requests
+ * of a refresh, one keychain call that runs into its timeout (the next ones fail at once), and a margin.
  */
-async function retryBusy(fn, codes = ['EPERM', 'EACCES', 'EBUSY']) {
+function keychainLockStaleMs(timeoutMs = KEYCHAIN_TIMEOUT_MS) {
+    return 2 * oauth_client_1.REQUEST_TIMEOUT_MS + timeoutMs + 10000;
+}
+keychainStore.keychainLockStaleMs = keychainLockStaleMs;
+function loadNativeKeyring() {
+    // A require inside a function, so a missing optional module fails here and not when the bundle loads.
+    return require('@napi-rs/keyring');
+}
+/** A server URL has no space, so this is never the account of another server. */
+function teamAccount(serverUrl, teamId) {
+    return `${serverUrl} ${teamId}`;
+}
+function reasonOf(error) {
     var _a;
-    for (let attempt = 0;; attempt++) {
-        try {
-            return await fn();
-        }
-        catch (error) {
-            if (attempt === 9 || !codes.includes((_a = (0, errors_1.errnoCode)(error)) !== null && _a !== void 0 ? _a : ''))
-                throw error;
-            await new Promise(resolve => setTimeout(resolve, 20 * (attempt + 1)));
-        }
-    }
-}
-function parseEntry(raw) {
-    var _a, _b;
-    try {
-        const entry = JSON.parse(raw);
-        const valid = typeof (entry === null || entry === void 0 ? void 0 : entry.serverUrl) === 'string' &&
-            typeof ((_a = entry === null || entry === void 0 ? void 0 : entry.tokens) === null || _a === void 0 ? void 0 : _a.accessToken) === 'string' &&
-            Number.isFinite((_b = entry === null || entry === void 0 ? void 0 : entry.tokens) === null || _b === void 0 ? void 0 : _b.expiresAt);
-        return valid ? entry : undefined;
-    }
-    catch {
-        return undefined;
-    }
+    return String((_a = error === null || error === void 0 ? void 0 : error.message) !== null && _a !== void 0 ? _a : error).split('\n')[0];
 }
 /**
- * Keeps one JSON file per server in <dir>/tokens (files 0600, folder 0700).
- * A write goes to a temporary file and is renamed, so a reader sees the old or the new file,
- * never half of one; the data is flushed to disk before the rename. A file that cannot be parsed
- * reads as signed out and is replaced on the next sign-in. A crash between write and rename can
- * leave a *.tmp file behind with the newest pair; it is not read, and delete() removes it.
- * File modes do not restrict access on Windows.
+ * Keeps each server's sign-in in the OS keychain (macOS Keychain, Windows Credential Manager,
+ * Secret Service on Linux) as the same JSON the file store writes, on Windows with the other teams'
+ * tokens in entries of their own (`entryPerTeam`). When the keychain module does not
+ * load or the keychain's first answer is an error, the process uses the file store instead. A file
+ * sign-in is read while the keychain has none for that server, or an older one; the next write (sign-in or refresh,
+ * both under the lock) moves it to the keychain and deletes the file. A write the keychain refuses
+ * goes to the file, and the keychain entry is deleted so it cannot hide the file.
+ * A read or delete that does not answer in time (macOS asking to allow another node binary) fails with
+ * KeychainTimeoutError; a write goes to the file, because the old refresh token is already spent. No
+ * other call starts until it has answered.
+ * The calls of one store run one at a time, so reads that start together wait on one dialog, not one each.
  */
-class FileTokenStore {
-    constructor(authDir) {
-        this.dir = path_1.default.join(authDir, 'tokens');
+class KeychainTokenStore {
+    constructor(options) {
+        var _a;
+        this.options = options;
+        this.state = 'unknown';
+        this.warned = false;
+        this.failed = false;
+        /** Settles when the last queued keychain call has answered or timed out. */
+        this.queue = Promise.resolve();
+        this.file = new token_store_1.FileTokenStore(options.authDir, keychainLockStaleMs(options.timeoutMs));
+        this.entryPerTeam = (_a = options.entryPerTeam) !== null && _a !== void 0 ? _a : process.platform === 'win32';
     }
     async get(serverUrl) {
-        const file = this.fileOf(serverUrl);
-        let raw;
-        try {
-            // EACCES is not retried here: on a read it means no permission.
-            raw = await retryBusy(() => (0, promises_1.readFile)(file, 'utf8'), ['EPERM', 'EBUSY']);
+        var _a;
+        return (_a = (await this.newest(serverUrl))) === null || _a === void 0 ? void 0 : _a.tokens;
+    }
+    /** The keychain and the file can hold different sign-ins, for example after one over SSH. */
+    async getAll(serverUrl) {
+        var _a;
+        const kept = (_a = (await this.readEntry(serverUrl))) === null || _a === void 0 ? void 0 : _a.tokens;
+        const filed = await this.file.get(serverUrl);
+        return [kept, filed].filter((tokens) => Boolean(tokens));
+    }
+    /**
+     * The server's sign-in and where it is. A process that uses only files may have stored one after the
+     * keychain entry was written, and a write that timed out went to the file: the later expiry is the
+     * newer one. With the same expiry the file wins, since a refresh can change only the refresh token.
+     */
+    async newest(serverUrl) {
+        const kept = await this.readEntry(serverUrl);
+        const filed = await this.file.get(serverUrl);
+        if (filed && !(kept && kept.tokens.expiresAt > filed.expiresAt))
+            return { tokens: filed, inKeychain: false };
+        if (!kept)
+            return undefined;
+        const teams = { ...kept.tokens.teams };
+        for (const id of kept.teamIds) {
+            const raw = await this.read(teamAccount(serverUrl, id));
+            const token = raw ? (0, token_store_1.parseTeamToken)(raw) : undefined;
+            // A lost team entry costs one refresh for that team, not the sign-in.
+            if (token)
+                teams[id] = token;
         }
-        catch (error) {
-            if ((0, errors_1.errnoCode)(error) === 'ENOENT')
-                return undefined;
-            throw new errors_1.TokenStorageError(`Cannot read ${file}`, { cause: error });
-        }
-        const entry = parseEntry(raw);
-        return (entry === null || entry === void 0 ? void 0 : entry.serverUrl) === serverUrl ? entry.tokens : undefined;
+        return { tokens: Object.keys(teams).length ? { ...kept.tokens, teams } : kept.tokens, inKeychain: true };
     }
     async set(serverUrl, tokens) {
-        await this.ensureDir();
-        const file = this.fileOf(serverUrl);
-        const temp = `${file}.${(0, crypto_1.randomBytes)(6).toString('hex')}.tmp`;
-        const entry = { serverUrl, tokens };
+        var _a, _b, _c;
+        const { teams = {}, ...rest } = tokens;
+        const teamIds = this.entryPerTeam ? Object.keys(teams) : [];
+        let previous = [];
         try {
-            const handle = await (0, promises_1.open)(temp, 'wx', 0o600);
-            try {
-                await handle.writeFile(JSON.stringify(entry, null, 2));
-                // Without it a power loss can leave an empty file, and the old refresh token is already spent.
-                await handle.sync();
+            if (this.entryPerTeam)
+                previous = (_b = (_a = (await this.readEntry(serverUrl))) === null || _a === void 0 ? void 0 : _a.teamIds) !== null && _b !== void 0 ? _b : [];
+            // The server's entry goes last: it holds the refresh token and the list of the team entries.
+            for (const id of teamIds)
+                await this.write(teamAccount(serverUrl, id), teams[id]);
+            if (await this.write(serverUrl, this.entryPerTeam ? { serverUrl, tokens: rest, teamIds } : { serverUrl, tokens })) {
+                await this.file.delete(serverUrl).catch(() => false);
+                for (const id of previous) {
+                    if (!teamIds.includes(id))
+                        await this.remove(teamAccount(serverUrl, id)).catch(() => false);
+                }
+                return;
             }
-            finally {
-                await handle.close();
-            }
-            await retryBusy(() => (0, promises_1.rename)(temp, file));
         }
         catch (error) {
-            await (0, promises_1.rm)(temp, { force: true });
-            throw new errors_1.TokenStorageError(`Cannot write ${file}`, { cause: error });
+            if (error instanceof errors_1.KeychainTimeoutError) {
+                this.fallBack('the OS keychain did not answer in time');
+            }
+            else {
+                this.fallBack(`the OS keychain refused the sign-in (${reasonOf((_c = error.cause) !== null && _c !== void 0 ? _c : error)})`);
+                for (const id of new Set([...previous, ...teamIds])) {
+                    await this.remove(teamAccount(serverUrl, id)).catch(() => false);
+                }
+                await this.remove(serverUrl).catch(() => false);
+            }
         }
+        await this.file.set(serverUrl, tokens);
     }
     async delete(serverUrl) {
-        // A *.tmp file left by a crash holds a refresh token too.
-        const prefix = `${path_1.default.basename(this.fileOf(serverUrl))}.`;
-        const names = await (0, promises_1.readdir)(this.dir).catch(() => []);
-        for (const name of names) {
-            if (name.startsWith(prefix) && name.endsWith('.tmp'))
-                await (0, promises_1.rm)(path_1.default.join(this.dir, name), { force: true });
-        }
-        try {
-            await retryBusy(() => (0, promises_1.unlink)(this.fileOf(serverUrl)));
-            return true;
-        }
-        catch (error) {
-            if ((0, errors_1.errnoCode)(error) === 'ENOENT')
-                return false;
-            throw new errors_1.TokenStorageError(`Cannot delete ${this.fileOf(serverUrl)}`, { cause: error });
-        }
+        var _a, _b;
+        const teamIds = this.entryPerTeam ? (_b = (_a = (await this.readEntry(serverUrl))) === null || _a === void 0 ? void 0 : _a.teamIds) !== null && _b !== void 0 ? _b : [] : [];
+        // The server's entry goes last: it lists the team entries, for a log out that has to be tried again.
+        for (const id of teamIds)
+            await this.remove(teamAccount(serverUrl, id));
+        const inKeychain = await this.remove(serverUrl);
+        return (await this.file.delete(serverUrl)) || inKeychain;
     }
-    async lock(serverUrl, fn) {
-        await this.ensureDir();
-        return (0, file_lock_1.withFileLock)(`${this.baseOf(serverUrl)}.lock`, fn);
+    lock(serverUrl, fn) {
+        return this.file.lock(serverUrl, fn);
     }
     async location(serverUrl) {
-        return { kind: 'file', path: this.fileOf(serverUrl) };
+        var _a;
+        return ((_a = (await this.newest(serverUrl))) === null || _a === void 0 ? void 0 : _a.inKeychain)
+            ? { kind: 'keychain', service: this.options.service }
+            : this.file.location(serverUrl);
     }
-    baseOf(serverUrl) {
-        // The server origin in base64url: a safe file name that maps back to the server.
-        return path_1.default.join(this.dir, buffer_1.Buffer.from(serverUrl).toString('base64url'));
+    /** Its first answer was an error. A module that did not load does not count: nothing was stored with it. */
+    keychainFailed() {
+        return this.failed;
     }
-    fileOf(serverUrl) {
-        return `${this.baseOf(serverUrl)}.json`;
+    /** The server's own entry; the tokens of `teamIds` are in entries of their own. */
+    async readEntry(serverUrl) {
+        var _a;
+        const raw = await this.read(serverUrl);
+        const entry = raw ? (0, token_store_1.parseEntry)(raw) : undefined;
+        return (entry === null || entry === void 0 ? void 0 : entry.serverUrl) === serverUrl ? { tokens: entry.tokens, teamIds: (_a = entry.teamIds) !== null && _a !== void 0 ? _a : [] } : undefined;
     }
-    async ensureDir() {
+    async read(account) {
+        var _a;
+        const secret = (_a = (await this.keychain(account, entry => entry.getSecret()))) === null || _a === void 0 ? void 0 : _a.value;
+        return secret ? buffer_1.Buffer.from(secret).toString('utf8') : undefined;
+    }
+    /** As raw bytes: a password is stored as UTF-16 on Windows, which halves what fits. False when the keychain is not used. */
+    async write(account, value) {
+        const secret = buffer_1.Buffer.from(JSON.stringify(value), 'utf8');
+        return Boolean(await this.keychain(account, entry => entry.setSecret(secret)));
+    }
+    async remove(account) {
+        var _a;
+        return Boolean((_a = (await this.keychain(account, entry => entry.deleteCredential()))) === null || _a === void 0 ? void 0 : _a.value);
+    }
+    /**
+     * Runs op on the keychain entry of an account. Undefined when the keychain is not used in this process.
+     * An error after the keychain has answered once is a TokenStorageError, as for a token file.
+     */
+    keychain(account, op) {
+        const turn = this.queue.then(() => this.call(account, op));
+        this.queue = turn.catch(() => undefined);
+        return turn;
+    }
+    /** One keychain call, run when the calls queued before it have answered or timed out. */
+    async call(account, op) {
+        var _a, _b;
+        if (this.state === 'off')
+            return undefined;
         try {
-            await (0, promises_1.mkdir)(this.dir, { recursive: true, mode: 0o700 });
-            // mkdir does not change a folder that exists already.
-            if (process.platform !== 'win32')
-                await (0, promises_1.chmod)(this.dir, 0o700);
+            (_a = this.keyring) !== null && _a !== void 0 ? _a : (this.keyring = ((_b = this.options.loadKeyring) !== null && _b !== void 0 ? _b : loadNativeKeyring)());
         }
         catch (error) {
-            throw new errors_1.TokenStorageError(`Cannot use the token folder ${this.dir}`, { cause: error });
+            this.state = 'off';
+            this.fallBack(`the OS keychain module did not load (${reasonOf(error)})`);
+            return undefined;
+        }
+        if (this.unanswered)
+            throw this.timeoutError();
+        let timer;
+        try {
+            // The async entry runs on libuv's pool, so the timer fires while a call waits on a system dialog.
+            const call = op(new this.keyring.AsyncEntry(this.options.service, account, ENTRY_OPTIONS));
+            const timeout = new Promise((_, reject) => {
+                var _a;
+                timer = setTimeout(() => {
+                    const settled = call.catch(() => undefined);
+                    this.unanswered = settled;
+                    void settled.then(() => this.unanswered === settled && (this.unanswered = undefined));
+                    reject(this.timeoutError());
+                }, (_a = this.options.timeoutMs) !== null && _a !== void 0 ? _a : KEYCHAIN_TIMEOUT_MS);
+            });
+            const value = await Promise.race([call, timeout]);
+            if (this.state === 'unknown')
+                this.state = 'on';
+            return { value };
+        }
+        catch (error) {
+            if (error instanceof errors_1.KeychainTimeoutError)
+                throw error;
+            if (this.state === 'on')
+                throw new errors_1.TokenStorageError('Cannot use the OS keychain', { cause: error });
+            this.state = 'off';
+            this.failed = true;
+            this.fallBack(`the OS keychain is not available (${reasonOf(error)})`);
+            return undefined;
+        }
+        finally {
+            clearTimeout(timer);
         }
     }
+    timeoutError() {
+        var _a;
+        const seconds = ((_a = this.options.timeoutMs) !== null && _a !== void 0 ? _a : KEYCHAIN_TIMEOUT_MS) / 1000;
+        const text = `The OS keychain did not answer within ${seconds} seconds. Look for a keychain dialog asking to allow access and allow it, then try again.`;
+        return new errors_1.KeychainTimeoutError(this.options.timeoutAdvice ? `${text} ${this.options.timeoutAdvice}` : text);
+    }
+    fallBack(reason) {
+        var _a, _b;
+        if (this.warned)
+            return;
+        this.warned = true;
+        (_b = (_a = this.options).warn) === null || _b === void 0 ? void 0 : _b.call(_a, `Applitools sign-in: ${reason}; using token files in ${this.options.authDir} instead.`);
+    }
 }
-tokenStore.FileTokenStore = FileTokenStore;
+keychainStore.KeychainTokenStore = KeychainTokenStore;
 
 (function (exports) {
 	Object.defineProperty(exports, "__esModule", { value: true });
-	exports.AUTH_VERSION = exports.FileTokenStore = exports.startSignIn = exports.DEFAULT_SIGN_IN_TIMEOUT_MS = exports.REFRESH_SKEW_MS = exports.isSameTeam = exports.AuthSession = exports.accessTokenClaims = exports.TokenStorageError = exports.TokenRequestError = exports.SignInError = exports.AuthExpiredError = exports.AuthError = exports.normalizeServerUrl = exports.DEFAULT_SCOPE = exports.createOAuthConfig = exports.openBrowser = void 0;
+	exports.AUTH_VERSION = exports.FileTokenStore = exports.KeychainTokenStore = exports.startSignIn = exports.PAGE_ACCESS_TIMEOUT_MS = exports.DEFAULT_SIGN_IN_TIMEOUT_MS = exports.REFRESH_SKEW_MS = exports.isSameTeam = exports.AuthSession = exports.accessTokenClaims = exports.TokenStorageError = exports.TokenRequestError = exports.SignInError = exports.NO_ACCOUNT = exports.KeychainTimeoutError = exports.AuthExpiredError = exports.AuthError = exports.normalizeServerUrl = exports.DEFAULT_SCOPE = exports.createOAuthConfig = exports.openBrowser = void 0;
 	var browser_1 = browser;
 	Object.defineProperty(exports, "openBrowser", { enumerable: true, get: function () { return browser_1.openBrowser; } });
 	var config_1 = config;
@@ -1154,6 +1645,8 @@ tokenStore.FileTokenStore = FileTokenStore;
 	var errors_1 = errors;
 	Object.defineProperty(exports, "AuthError", { enumerable: true, get: function () { return errors_1.AuthError; } });
 	Object.defineProperty(exports, "AuthExpiredError", { enumerable: true, get: function () { return errors_1.AuthExpiredError; } });
+	Object.defineProperty(exports, "KeychainTimeoutError", { enumerable: true, get: function () { return errors_1.KeychainTimeoutError; } });
+	Object.defineProperty(exports, "NO_ACCOUNT", { enumerable: true, get: function () { return errors_1.NO_ACCOUNT; } });
 	Object.defineProperty(exports, "SignInError", { enumerable: true, get: function () { return errors_1.SignInError; } });
 	Object.defineProperty(exports, "TokenRequestError", { enumerable: true, get: function () { return errors_1.TokenRequestError; } });
 	Object.defineProperty(exports, "TokenStorageError", { enumerable: true, get: function () { return errors_1.TokenStorageError; } });
@@ -1165,7 +1658,10 @@ tokenStore.FileTokenStore = FileTokenStore;
 	Object.defineProperty(exports, "REFRESH_SKEW_MS", { enumerable: true, get: function () { return session_1.REFRESH_SKEW_MS; } });
 	var sign_in_1 = signIn;
 	Object.defineProperty(exports, "DEFAULT_SIGN_IN_TIMEOUT_MS", { enumerable: true, get: function () { return sign_in_1.DEFAULT_SIGN_IN_TIMEOUT_MS; } });
+	Object.defineProperty(exports, "PAGE_ACCESS_TIMEOUT_MS", { enumerable: true, get: function () { return sign_in_1.PAGE_ACCESS_TIMEOUT_MS; } });
 	Object.defineProperty(exports, "startSignIn", { enumerable: true, get: function () { return sign_in_1.startSignIn; } });
+	var keychain_store_1 = keychainStore;
+	Object.defineProperty(exports, "KeychainTokenStore", { enumerable: true, get: function () { return keychain_store_1.KeychainTokenStore; } });
 	var token_store_1 = tokenStore;
 	Object.defineProperty(exports, "FileTokenStore", { enumerable: true, get: function () { return token_store_1.FileTokenStore; } });
 	var version_1 = version$1;
@@ -5192,37 +5688,6 @@ async function fetchRawDiffs(rawSession, stepIndex, baseUrl, accountId, keys, de
     return rects;
 }
 
-// Assumption, not confirmed by the backend: no client with this id is registered yet.
-const DEFAULT_CLIENT_ID = 'applitools-mcp';
-/** The OAuth settings for one server, from the arguments and the environment. */
-function resolveOAuthConfig(options = {}) {
-    var _a;
-    const env = (_a = options.env) !== null && _a !== void 0 ? _a : process.env;
-    return dist.createOAuthConfig({
-        serverUrl: options.serverUrl || env.APPLITOOLS_SERVER_URL || DEFAULT_SERVER_URL,
-        clientId: env.APPLITOOLS_OAUTH_CLIENT_ID || DEFAULT_CLIENT_ID,
-        scope: env.APPLITOOLS_OAUTH_SCOPE,
-        authorizeUrl: env.APPLITOOLS_OAUTH_AUTHORIZE_URL,
-        tokenUrl: env.APPLITOOLS_OAUTH_TOKEN_URL,
-        issuer: env.APPLITOOLS_OAUTH_ISSUER,
-        accountId: authorizeAccountId(options.accountId || env.APPLITOOLS_OAUTH_ACCOUNT_ID),
-        assertTrustedUrl: assertTrustedEyesUrl,
-    });
-}
-/**
- * A team id as `account_id`, as written: the server compares ids exactly, and team ids end in `~~`
- * or `__`, never `==`. A clipped id (no padding) is sent as it is, and the server refuses it.
- */
-function authorizeAccountId(accountId) {
-    return accountId || undefined;
-}
-function defaultAuthDir(env = process.env) {
-    return env.APPLITOOLS_MCP_AUTH_DIR || path.join(os.homedir(), '.applitools', 'mcp');
-}
-function defaultTokenStore(env = process.env) {
-    return new dist.FileTokenStore(defaultAuthDir(env));
-}
-
 class MissingApiKeyError extends Error {
     constructor() {
         super('API key is missing. Please provide APPLITOOLS_API_KEY.');
@@ -5739,6 +6204,60 @@ async function externalLog(eventName, data, level = 'Notice') {
     }
 }
 
+// The client the test sites register (testeyes, testaieyes); production does not accept it yet.
+const DEFAULT_CLIENT_ID = 'mcp-client';
+const KEYCHAIN_SERVICE = 'applitools-mcp';
+/** The OAuth settings for one server, from the arguments and the environment. */
+function resolveOAuthConfig(options = {}) {
+    var _a;
+    const env = (_a = options.env) !== null && _a !== void 0 ? _a : process.env;
+    return dist.createOAuthConfig({
+        serverUrl: options.serverUrl || env.APPLITOOLS_SERVER_URL || DEFAULT_SERVER_URL,
+        clientId: env.APPLITOOLS_OAUTH_CLIENT_ID || DEFAULT_CLIENT_ID,
+        scope: env.APPLITOOLS_OAUTH_SCOPE,
+        authorizeUrl: env.APPLITOOLS_OAUTH_AUTHORIZE_URL,
+        tokenUrl: env.APPLITOOLS_OAUTH_TOKEN_URL,
+        issuer: env.APPLITOOLS_OAUTH_ISSUER,
+        accountId: authorizeAccountId(options.accountId || env.APPLITOOLS_OAUTH_ACCOUNT_ID),
+        assertTrustedUrl: assertTrustedEyesUrl,
+    });
+}
+/**
+ * A team id as `account_id`, as written: the server compares ids exactly, and team ids end in `~~`
+ * or `__`, never `==`. A clipped id (no padding) is sent as it is, and the server refuses it.
+ */
+function authorizeAccountId(accountId) {
+    return accountId || undefined;
+}
+function defaultAuthDir(env = process.env) {
+    return env.APPLITOOLS_MCP_AUTH_DIR || path.join(os.homedir(), '.applitools', 'mcp');
+}
+const KEYCHAIN_TIMEOUT_ADVICE = 'To keep the sign-in in a file instead, set APPLITOOLS_MCP_AUTH_DIR to a folder and sign in again.';
+const stores = new Map();
+/**
+ * The OS keychain, with token files in the folder as its fallback and lock place. A folder set in
+ * APPLITOOLS_MCP_AUTH_DIR means files only: the keychain is one per OS user.
+ * One store per folder, kind and process, so the keychain is probed and a fallback logged once.
+ */
+function defaultTokenStore(env = process.env) {
+    const dir = defaultAuthDir(env);
+    const keychain = !env.APPLITOOLS_MCP_AUTH_DIR;
+    const key = `${keychain ? 'keychain' : 'file'}:${dir}`;
+    let store = stores.get(key);
+    if (!store) {
+        store = keychain
+            ? new dist.KeychainTokenStore({
+                service: KEYCHAIN_SERVICE,
+                authDir: dir,
+                warn: message => log$1('warn', message),
+                timeoutAdvice: KEYCHAIN_TIMEOUT_ADVICE,
+            })
+            : new dist.FileTokenStore(dir);
+        stores.set(key, store);
+    }
+    return store;
+}
+
 /** Roles change rarely; this keeps userinfo off every tool call. */
 const ROLE_TTL_MS = 5 * 60000;
 const roles = new Map();
@@ -5753,7 +6272,7 @@ function userOf(token) {
     const user = [claims === null || claims === void 0 ? void 0 : claims.email, claims === null || claims === void 0 ? void 0 : claims.sub].find(claim => typeof claim === 'string' && claim);
     return crypto.scryptSync(user !== null && user !== void 0 ? user : token, SALT, 8, { N: 1024 }).toString('hex');
 }
-/** `team` with `~` read as `=`: a dashboard link writes the padding of the id userinfo lists as `~`. */
+/** `team` with `~` read as `=`, so both spellings of the padding share one entry. */
 function cacheKey(serverUrl, token, team) {
     return `${dist.normalizeServerUrl(serverUrl)} ${userOf(token)} ${team.replace(/~/g, '=')}`;
 }
@@ -5823,6 +6342,18 @@ function forgetTeamRoles(url, deps = {}) {
         if (key.startsWith(`${server} `))
             cache.delete(key);
 }
+/**
+ * The id userinfo lists for the URL's team when the URL writes it another way (clipped or with other
+ * padding): the server takes a team change only with the exact id. Undefined when none or several match.
+ */
+async function listedTeamId(url, token, deps = {}) {
+    const wanted = new URL(url).searchParams.get('accountId');
+    const accounts = wanted ? await fetchAccounts(new URL(url).origin, token, deps) : undefined;
+    if (!Array.isArray(accounts))
+        return undefined;
+    const matches = accounts.filter(account => dist.isSameTeam(account.accountId, wanted));
+    return matches.length === 1 ? matches[0].accountId : undefined;
+}
 function roleOf(account) {
     const role = { team: account.accountName || account.accountId, viewer: account.isViewer };
     return account.isDisabled ? { ...role, disabled: true } : role;
@@ -5860,7 +6391,27 @@ async function fetchAccounts(origin, token, deps) {
         return undefined;
     }
 }
+/**
+ * For the sign-in page: view-only when userinfo says the user is a viewer of the token's team (its
+ * `accountId` claim, else the current team). A disabled team is blocked when the token's `orgBlocked`
+ * claim says so, as the server still lets it read; else none, which fails the sign-in. Always asks userinfo: the cache may hold the roles of the user's previous sign-in.
+ */
+function pageAccessFor(serverUrl, deps = {}) {
+    return async (token) => {
+        const url = new URL(serverUrl);
+        const claims = dist.accessTokenClaims(token);
+        const team = claims === null || claims === void 0 ? void 0 : claims.accountId;
+        if (typeof team === 'string' && team)
+            url.searchParams.set('accountId', team);
+        const role = await teamRole(url.href, token, { ...deps, cache: new Map() });
+        if (role === null || role === void 0 ? void 0 : role.disabled)
+            return (claims === null || claims === void 0 ? void 0 : claims.orgBlocked) === true ? 'blocked' : 'none';
+        return role && (role.viewer ? 'view-only' : 'full');
+    };
+}
 
+/** A team id: 22 base64 characters and up to two of padding, written as `=`, `~` or `_`, or none. */
+const TEAM_ID = /^[A-Za-z0-9+/_-]{22}[=~_]{0,2}$/;
 /** A tool call gets a token valid this long; past that, the next request starts a background refresh. */
 const TOOL_MIN_VALIDITY_MS = 5 * 60000;
 function isAuthBetaOn(env = process.env) {
@@ -5884,13 +6435,15 @@ function sessionFor(url, deps) {
 }
 /**
  * Whether a tool call on this URL would use a stored sign-in for a write.
- * Reads only the stored sign-in, never a server; false on any error.
+ * Reads only the stored sign-in, never a server; false on any error but a keychain that does not answer.
  */
 async function hasSignIn(url, deps = {}) {
     try {
         return Boolean(url && (await liveSignIn(url, deps)));
     }
-    catch {
+    catch (error) {
+        if (error instanceof dist.KeychainTimeoutError)
+            throw error;
         return false;
     }
 }
@@ -5921,7 +6474,7 @@ function signInEnded(error, session) {
         return new SignInEndedError(`${error.message}. Sign in again: call the eyes_authenticate tool, or run \`${command}\`. Or set APPLITOOLS_READ_KEY (and APPLITOOLS_WRITE_KEY for changes).`);
     }
     // With a read key a tool call uses the keys instead (`toolAccess`).
-    return new TeamRefusedError(`${error.message}. Sign in again: call the eyes_authenticate tool with teamUrl set to this URL, or run \`${command} --account-id ${error.accountId}\`. Or set APPLITOOLS_READ_KEY to use a key for this team.`);
+    return new TeamRefusedError(`${error.message}. Sign in again: call the eyes_authenticate tool with action "sign_in_again" and teamUrl set to this URL, or run \`${command} --account-id ${error.accountId}\`. Or set APPLITOOLS_READ_KEY to use a key for this team.`);
 }
 /**
  * The sign-in's access token for the server and team (`accountId`) of a tool URL. Undefined when the
@@ -5934,14 +6487,33 @@ async function signedInBearer(url, deps = {}) {
         return undefined;
     const { session, parsed } = found;
     // As on authorize; `getToken` still takes a stored team by its stored spelling.
-    const accountId = authorizeAccountId((_a = parsed.searchParams.get('accountId')) !== null && _a !== void 0 ? _a : undefined);
+    let accountId = authorizeAccountId((_a = parsed.searchParams.get('accountId')) !== null && _a !== void 0 ? _a : undefined);
     const now = (_b = deps.now) !== null && _b !== void 0 ? _b : Date.now;
+    let retried = false;
+    /** After a refused team change: the id userinfo lists for the URL's team, read with the current team's token. */
+    const listedTeam = async () => {
+        const current = await session.getToken(undefined, TOOL_MIN_VALIDITY_MS).catch(error => {
+            // As in `notInTeam`: a current team's sign-in that ended fails with its own text.
+            if (error instanceof dist.AuthExpiredError)
+                throw signInEnded(error, session);
+            return undefined;
+        });
+        return current && listedTeamId(url, current.accessToken, { fetch: deps.fetch });
+    };
     const getToken = async (rejected) => {
         try {
             return await session.getToken(accountId, TOOL_MIN_VALIDITY_MS, rejected);
         }
         catch (error) {
-            throw error instanceof dist.AuthExpiredError ? signInEnded(error, session) : error;
+            if (!(error instanceof dist.AuthExpiredError))
+                throw error;
+            const listed = !rejected && !retried && error.accountId && TEAM_ID.test(error.accountId) ? await listedTeam() : undefined;
+            if (listed && listed !== accountId) {
+                retried = true;
+                accountId = listed;
+                return getToken();
+            }
+            throw signInEnded(error, session);
         }
     };
     const token = await getToken();
@@ -5960,11 +6532,16 @@ async function signedInBearer(url, deps = {}) {
         }
         return current.accessToken;
     };
-    /** A token stored by another process wins over a refresh. A network failure keeps the refusal; an ended sign-in says how to sign in again. */
+    /**
+     * A token stored by another process wins over a refresh. A network failure keeps the refusal; an ended sign-in
+     * says how to sign in again, and a keychain that does not answer says to allow its dialog.
+     */
     const renew = async (rejected) => {
         if (current.accessToken !== rejected)
             return current.accessToken;
         const next = await getToken(rejected).catch(error => {
+            if (error instanceof dist.KeychainTimeoutError)
+                throw error;
             if (error instanceof dist.TokenRequestError || error instanceof dist.TokenStorageError)
                 return undefined;
             throw error;
@@ -6015,7 +6592,7 @@ async function viewOnlyTeam(url, deps = {}) {
     }
 }
 /**
- * Story 7 and 11 for one tool call. With a read key, a team the user is not in (by `userinfo`, or a
+ * The credentials of one tool call. With a read key, a team the user is not in (by `userinfo`, or a
  * refused team change) is read with the keys for the whole call. With a write key, a team the sign-in
  * can only view is written with the key. A sign-in that ended for the current team fails the call.
  */
@@ -6122,7 +6699,14 @@ function describeSources(list) {
 async function logAccessSources(dir, env = process.env) {
     if (!isAuthBetaOn(env))
         return;
-    const { read, write } = await accessSources(dir, { env });
+    const sources = await accessSources(dir, { env }).catch(error => {
+        if (!(error instanceof dist.KeychainTimeoutError))
+            throw error;
+        log$1('warn', `[MCP Server] Eyes results access not checked: ${error.message}`);
+    });
+    if (!sources)
+        return;
+    const { read, write } = sources;
     log$1('info', `[MCP Server] Eyes results access: read uses ${describeSources(read)}; write uses ${describeSources(write)}`);
     if (!read.length) {
         log$1('warn', `[MCP Server] The eyes_inspect_*, eyes_review_* and eyes_resolve_* tools have no read access: set ${KEYS.read} or sign in with \`${AUTH_BETA_ENV}=1 npx @applitools/mcp auth\``);
@@ -6164,21 +6748,30 @@ function stripControls(text) {
 function signedInText(email, serverUrl) {
     return email ? `Signed in as ${stripControls(email)} on ${serverUrl}.` : `Signed in to ${serverUrl}.`;
 }
-function describeError(error, config, timeoutMs = dist.DEFAULT_SIGN_IN_TIMEOUT_MS, retry = 'Run \`npx @applitools/mcp auth\` to try again.') {
-    return stripControls(messageFor(error, config, timeoutMs, retry));
+function describeError(error, config, timeoutMs = dist.DEFAULT_SIGN_IN_TIMEOUT_MS, retry = 'Run \`npx @applitools/mcp auth\` to try again.', otherTeam = 'run the command again with \`--account-id <team>\`, where <team> is the \`accountId\` in a link to its Eyes results') {
+    return stripControls(messageFor(error, config, timeoutMs, retry, otherTeam));
 }
-/** `error_description` of an access_denied when the user has no team the sign-in can use. */
-const NO_ACCOUNT = 'no_account';
+/** Added to a log out's text: where the sign-in may still be valid. */
+function signInLeftText({ removed, revoked }, store) {
+    var _a;
+    const server = removed && !revoked
+        ? ' The sign-in could not be ended on the server, so it stays valid there until it expires.'
+        : '';
+    const keychain = ((_a = store.keychainFailed) === null || _a === void 0 ? void 0 : _a.call(store))
+        ? ' The OS keychain could not be checked, so a sign-in may still be there. If you use one, unlock it, restart and log out again.'
+        : '';
+    return server + keychain;
+}
 /** Texts follow the product proposal. The backend does not send account_not_found yet. */
-function messageFor(error, config, timeoutMs, retry) {
+function messageFor(error, config, timeoutMs, retry, otherTeam) {
     var _a;
     if (error instanceof dist.SignInError) {
         switch (error.reason) {
             case 'cancelled':
                 return 'Sign-in cancelled. Nothing was saved.';
             case 'access_denied':
-                // The consent step's answer when the user has no team to sign in to (AD-19091).
-                if (error.detail === NO_ACCOUNT)
+                // The consent step's answer when the user has no team to sign in to.
+                if (error.detail === dist.NO_ACCOUNT)
                     return `You have no Applitools team to sign in to. Ask your Applitools admin to add you to a team, then sign in again. ${retry}`;
                 return `Sign-in cancelled. ${retry}`;
             case 'account_not_found':
@@ -6187,6 +6780,8 @@ function messageFor(error, config, timeoutMs, retry) {
                     : `You don't have access to ${new URL(config.serverUrl).host}. Contact your Applitools admin, then sign in again.`;
             case 'issuer_mismatch':
                 return `Sign-in stopped: the answer did not come from the server you sign in to (${error.detail}). Nothing was saved. ${retry}`;
+            case 'team_disabled':
+                return `The Applitools team you signed in to is disabled. Nothing was saved. To sign in to another team, ${otherTeam}. To enable this team, contact your Applitools admin.`;
             case 'timeout':
                 return `Sign-in timed out after ${Math.round(timeoutMs / 60000)} minutes. ${retry}`;
             default:
@@ -6196,6 +6791,8 @@ function messageFor(error, config, timeoutMs, retry) {
     if (error instanceof dist.TokenRequestError && error.kind === 'network') {
         return `Cannot reach ${config.tokenUrl}. Check your network or APPLITOOLS_SERVER_URL. ${retry}`;
     }
+    if (error instanceof dist.KeychainTimeoutError)
+        return error.message;
     if (error instanceof dist.AuthError)
         return `${error.message}. ${retry}`;
     throw error;
@@ -6246,14 +6843,21 @@ async function runCli(argv, deps = {}) {
             print('\n  [s] Sign in again (replaces this sign-in)\n  [l] Log out\n  [q] Quit (default)\n');
             const choice = (await readLine()).trim().toLowerCase();
             if (choice === 'l') {
-                await session.logout();
-                print(`Signed out of ${config.serverUrl}.`);
+                const result = await session.logout();
+                print(`Signed out of ${config.serverUrl}.${signInLeftText(result, store)}`);
                 return EXIT_OK;
             }
             if (choice !== 's')
                 return EXIT_OK;
         }
-        const flow = await dist.startSignIn({ config, store, timeoutMs, fetch: deps.fetch, now: deps.now });
+        const flow = await dist.startSignIn({
+            config,
+            store,
+            timeoutMs,
+            fetch: deps.fetch,
+            now: deps.now,
+            pageAccess: pageAccessFor(config.serverUrl, { fetch: deps.fetch, now: deps.now }),
+        });
         const onInterrupt = (_h = deps.onInterrupt) !== null && _h !== void 0 ? _h : (listener => {
             // server.ts registers a SIGINT handler on import that exits with 0 before the flow can end.
             const others = process.listeners('SIGINT');
@@ -6269,6 +6873,7 @@ async function runCli(argv, deps = {}) {
         try {
             print(`Sign in to Applitools at:\n${flow.authorizeUrl}\n`);
             print('Press Enter to open your browser, or Ctrl-C to cancel.');
+            print("If the page doesn't load, start sign-in again.");
             const openBrowser = (_j = deps.openBrowser) !== null && _j !== void 0 ? _j : dist.openBrowser;
             // Not awaited: the user may open the URL by hand instead. A failed opener is ignored: the URL is printed.
             void readLine().then(() => openBrowser(flow.authorizeUrl).catch(() => undefined));
@@ -6278,8 +6883,9 @@ async function runCli(argv, deps = {}) {
             stopListening();
         }
         const location = await ((_k = store.location) === null || _k === void 0 ? void 0 : _k.call(store, config.serverUrl).catch(() => undefined));
-        if (location)
-            print(`Sign-in saved to ${location.path}.`);
+        if (location) {
+            print(location.kind === 'keychain' ? 'Sign-in saved to your OS keychain.' : `Sign-in saved to ${location.path}.`);
+        }
         const email = await session
             .status()
             .then(status => (status.signedIn ? status.email : undefined))
@@ -6734,8 +7340,8 @@ function keySources() {
 
 var name = "@applitools/mcp";
 var mcpName = "io.github.applitools/applitools";
-var mcpRegistryVersion = "1.0.24";
-var version = "0.12.0";
+var mcpRegistryVersion = "1.0.25";
+var version = "0.13.0";
 var description = "Applitools MCP server for AI coding assistants";
 var main$1 = "./dist/index.js";
 var bin = "./dist/index.js";
@@ -6746,7 +7352,7 @@ var scripts = {
 	"build:bundle": "yarn clean && yarn build && BUILD_MODE=bundle yarn type-check && BUILD_MODE=bundle rollup -c",
 	"build:watch": "rollup -c --watch",
 	prepublishOnly: "yarn build",
-	test: "yarn test:mocha && yarn test:tools && yarn workspace @applitools/auth test",
+	test: "yarn test:mocha && yarn test:tools",
 	"test:mocha": "mocha test/**/*.spec.ts --parallel",
 	"test:tools": "vitest run",
 	"test:smoke": "node test/smoke/server-boot.mjs",
@@ -6834,6 +7440,9 @@ var lavamoat = {
 		"vitest>vite-node>vite>esbuild": false
 	}
 };
+var optionalDependencies = {
+	"@napi-rs/keyring": "^2.1.2"
+};
 var packageJson = {
 	name: name,
 	mcpName: mcpName,
@@ -6853,7 +7462,8 @@ var packageJson = {
 	dependencies: dependencies,
 	devDependencies: devDependencies,
 	publishConfig: publishConfig,
-	lavamoat: lavamoat
+	lavamoat: lavamoat,
+	optionalDependencies: optionalDependencies
 };
 
 /**
@@ -8014,7 +8624,7 @@ const defaultResolverDeps = {
     verify: verifyApiKeyWithServer,
 };
 const READ_KEY = 'read';
-// The backend compares accountIds as exact strings, and older accounts pad with `__` rather than `~~`.
+// The backend compares accountIds as exact strings, and older accounts pad with `~~`, newer ones with `__`.
 const BODY_LENGTH = 22;
 const PADDINGS = ['~~', '__'];
 // One quick retry: a failed heal only sends the id unchanged, and the next call probes again.
@@ -8839,9 +9449,10 @@ async function runHistory(url, stepIndex, nodeIds, count, keys, deps = defaultRu
 // two different tool calls investigating the same entity need to land on the same completion
 // record regardless of how each one happened to phrase the URL.
 // Scope ids use the *raw* parsed accountId, never the network-verified one (identity keys must
-// not depend on network state); trailing `~~` padding is stripped so a clipped root URL and a
-// canonical tool-built child URL still converge on the same scope id, offline.
-const normalize = (id) => id.replace(/~+$/, '');
+// not depend on network state); the trailing padding (`~~` on older teams, `__` on newer ones) is
+// stripped so a clipped root URL and a canonical tool-built child URL still converge on the same
+// scope id, offline. `_` is also a base64url character, so it is stripped only from a full-length id.
+const normalize = (id) => { var _a, _b; return (_b = (_a = /^([A-Za-z0-9+/_-]{22})[~_=]{1,2}$/.exec(id)) === null || _a === void 0 ? void 0 : _a[1]) !== null && _b !== void 0 ? _b : id.replace(/~+$/, ''); };
 function scenarioId(accountId, batchId, scenarioName) {
     return `scenario:${normalize(accountId)}:${batchId}:${scenarioName}`;
 }
@@ -8910,7 +9521,11 @@ function rootScopeId(scopeId) {
 function publicFlow({ cancel: _cancel, settled: _settled, ...flow }) {
     return flow;
 }
+const noop = () => { };
+/** How long one `wait` call stays open: below the 60 s after which an MCP client gives up by default. */
+const WAIT_MS = 45000;
 const CHAT_RETRY = 'Call eyes_authenticate to try again.';
+const CHAT_OTHER_TEAM = 'call eyes_authenticate with action "sign_in_again" and teamUrl, a link to Eyes test results of that team';
 /**
  * The sign-in flows the server process runs for the chat: one at a time, the listener kept here, so
  * a later tool call reports how it ended. Ending a flow that did not complete stops the sign-in that
@@ -8928,6 +9543,13 @@ class ChatSignIn {
     /** The settings of the last flow, so a first-use sign-in to a URL's server is the one the tool reports on. */
     lastConfig() {
         return this.config;
+    }
+    /** Like `takeEnded`, for a flow on that server that ended without a sign-in; leaves any other outcome. */
+    takeFailed(serverUrl) {
+        const ended = this.ended;
+        if (!ended || ended.outcome === 'completed' || ended.serverUrl !== serverUrl)
+            return undefined;
+        return this.takeEnded();
     }
     /** How the last flow ended, once: the next call gets undefined. */
     takeEnded() {
@@ -8962,7 +9584,13 @@ class ChatSignIn {
         this.ended = undefined;
         const store = (_b = this.deps.store) !== null && _b !== void 0 ? _b : defaultTokenStore(this.deps.env);
         const timeoutMs = (_c = this.deps.timeoutMs) !== null && _c !== void 0 ? _c : dist.DEFAULT_SIGN_IN_TIMEOUT_MS;
-        const signIn = await dist.startSignIn({ config, store, timeoutMs, fetch: this.deps.fetch });
+        const signIn = await dist.startSignIn({
+            config,
+            store,
+            timeoutMs,
+            fetch: this.deps.fetch,
+            pageAccess: pageAccessFor(config.serverUrl, { fetch: this.deps.fetch }),
+        });
         const flow = {
             serverUrl: config.serverUrl,
             authorizeUrl: signIn.authorizeUrl,
@@ -8987,6 +9615,30 @@ class ChatSignIn {
             end({ outcome: 'completed', email: (status === null || status === void 0 ? void 0 : status.signedIn) ? status.email : undefined });
         }, error => end({ ...failure$1(error), message: messageOf(error, config, timeoutMs) }));
         return publicFlow(flow);
+    }
+    /**
+     * Resolves once no flow waits for the browser, or after `ms`. A flow that replaces the waiting one
+     * is waited for too. The caller reads the outcome from `takeEnded` and `pending`.
+     */
+    async waitForEnd(ms) {
+        var _a, _b;
+        let timer;
+        let expired = false;
+        const limit = new Promise(resolve => {
+            timer = setTimeout(() => {
+                expired = true;
+                resolve();
+            }, ms);
+        });
+        try {
+            while (!expired && (this.starting || ((_a = this.flow) === null || _a === void 0 ? void 0 : _a.outcome) === 'pending')) {
+                const next = this.starting ? this.starting.flow.then(noop, noop) : (_b = this.flow) === null || _b === void 0 ? void 0 : _b.settled;
+                await Promise.race([next, limit]);
+            }
+        }
+        finally {
+            clearTimeout(timer);
+        }
     }
     /**
      * Cancels a waiting flow and waits for it to end. `cancelled`: nothing was stored, and the caller
@@ -9036,8 +9688,8 @@ function failure$1(error) {
     if (error instanceof dist.SignInError) {
         if (error.reason === 'cancelled')
             return { outcome: 'cancelled', cancelSource: 'tool' };
-        if (error.reason === 'access_denied' && error.detail === NO_ACCOUNT)
-            return { outcome: 'failed', reasonCode: NO_ACCOUNT };
+        if (error.reason === 'access_denied' && error.detail === dist.NO_ACCOUNT)
+            return { outcome: 'failed', reasonCode: dist.NO_ACCOUNT };
         if (error.reason === 'access_denied')
             return { outcome: 'cancelled', cancelSource: 'browser' };
         if (error.reason === 'timeout')
@@ -9055,7 +9707,7 @@ function failure$1(error) {
 function messageOf(error, config, timeoutMs) {
     if (!(error instanceof dist.AuthError))
         return `Sign-in failed. ${CHAT_RETRY}`;
-    return describeError(error, config, timeoutMs, CHAT_RETRY);
+    return describeError(error, config, timeoutMs, CHAT_RETRY, CHAT_OTHER_TEAM);
 }
 /**
  * Whether a person is likely watching the chat, so a tool call may start a sign-in on its own.
@@ -9077,28 +9729,53 @@ function isInteractiveSession(env, client, capabilities, platform = process.plat
 }
 /** The process's sign-in flows. */
 const chatSignIn = new ChatSignIn();
-function linkText(flow, notice) {
+/**
+ * The link and what the agent does with it: show it and end its turn. The user does not see a tool
+ * result, and the flow ends in this process without another call.
+ */
+function linkText(flow, next, notice) {
     return [
         `Sign in to Applitools (${flow.serverUrl}) with this link:\n${flow.authorizeUrl}`,
-        'Show the link to the user and ask them to open it in a browser on this computer and sign in. ' +
-            'The link works for 10 minutes. When they say they are done, call eyes_authenticate again.',
+        'The user cannot see this tool result. Write the full link in your reply, ask them to open it in a browser on this ' +
+            'computer, sign in and then tell you, and end your turn. The link works for 10 minutes, and the sign-in completes in ' +
+            `the background. Also tell them: "If the page doesn't load, start sign-in again." ${next}`,
         ...(notice ? [notice] : []),
+    ].join('\n\n');
+}
+function notSignedIn(body) {
+    return [
+        'Not signed in to Applitools.',
+        body,
+        "To use API keys instead, set APPLITOOLS_READ_KEY in the project's .env.",
     ].join('\n\n');
 }
 /**
  * For a tool call that has neither a sign-in nor a read key: in an interactive session, ends the
  * call with a sign-in link instead of the key setup text. Returns when there is no flow to show, and
  * for a URL without accountId: the tools cannot read it with any credential, so a sign-in would not help.
+ * When a sign-in to the URL's server ended without tokens and nobody reported it, ends the call with why,
+ * also in a session that is not interactive.
  */
-async function offerSignIn(url) {
+async function offerSignIn(url, signIn = chatSignIn) {
     if (!new URL(url).searchParams.get('accountId'))
         return;
     const interactive = isInteractiveSession(process.env, getClientInfo(), getClientCapabilities());
-    const flow = await chatSignIn.forFirstUse(url, interactive);
-    if (!flow)
+    const flow = await signIn.forFirstUse(url, interactive);
+    if (!flow) {
+        // A sign-in that ended without tokens and was not reported yet: say why once (no team, for
+        // example), instead of the key setup text that leads to a new link.
+        const ended = signIn.takeFailed(dist.normalizeServerUrl(new URL(url).origin));
+        if (ended === null || ended === void 0 ? void 0 : ended.message) {
+            recordToolTelemetry({
+                auth_outcome: ended.outcome,
+                cancel_source: ended.cancelSource,
+                reason_code: ended.reasonCode,
+            });
+            throw new ToolFailure({ content: [{ type: 'text', text: notSignedIn(ended.message) }], isError: true }, `not signed in: sign-in ${ended.outcome}`);
+        }
         return;
-    const useKeys = "To use API keys instead, set APPLITOOLS_READ_KEY in the project's .env.";
-    const text = `Not signed in to Applitools.\n\n${linkText(flow)}\n\nThen call this tool again. ${useKeys}`;
+    }
+    const text = notSignedIn(linkText(flow, 'When the user writes again, call this tool again.'));
     // The link carries the team id, so the failed event names only what happened.
     throw new ToolFailure({ content: [{ type: 'text', text }], isError: true }, 'not signed in: sign-in link returned');
 }
@@ -9137,7 +9814,9 @@ function resolveApiKey(spec, urlForAccountHint, apiKey) {
     const server = new URL(urlForAccountHint).origin;
     // The link names the URL's own server only with the auth beta; without it the text is unchanged.
     const apiKeysUrl = `${authBeta ? server : 'https://eyes.applitools.com'}/app/admin/api-keys${accountIdMatch ? `?accountId=${accountIdMatch[1]}` : ''}`;
-    const signIn = spec.signIn && authBeta
+    const signIn = 
+    // A URL without accountId starts no sign-in (`offerSignIn`), so the text offers none.
+    spec.signIn && authBeta && accountIdMatch
         ? `Or sign in instead of setting a key: call the eyes_authenticate tool with teamUrl set to this URL, or run \`${AUTH_BETA_ENV}=1 npx @applitools/mcp auth --server-url ${server}\`.\n\n`
         : '';
     throw new Error(`Error: ${spec.envVar} is not set.\n\n` +
@@ -9213,9 +9892,11 @@ class RecordingKeyProvider extends StaticApiKeyProvider {
             this.use(access, 'oauth');
         return token;
     }
+    // A key that only tries the fetch the token got 404 on does not count: `keepKeys` records the switch.
     getReadKey() {
         const key = super.getReadKey();
-        this.use('read', 'key');
+        if (!super.getBearerToken('read'))
+            this.use('read', 'key');
         return key;
     }
     getWriteKey() {
@@ -9738,11 +10419,10 @@ class WriteRefusedError extends Error {
 }
 function write(request, keys) {
     return request.catch(error => {
-        var _a;
         const message = error instanceof Error ? error.message : String(error);
         if (!/^Request failed: 403\b/.test(message))
             throw error;
-        throw new WriteRefusedError(message, Boolean((_a = keys.getBearerToken) === null || _a === void 0 ? void 0 : _a.call(keys, 'write')));
+        throw new WriteRefusedError(message, Boolean(keys.getBearerToken('write')));
     });
 }
 function failure(prefix, error) {
@@ -14075,9 +14755,12 @@ function registerReviewTools(server, deps = defaultPhaseTrackerDeps) {
 
 const EYES_AUTHENTICATE_TOOL = 'eyes_authenticate';
 const DESCRIPTION = `Signs the user in to Applitools with their browser (preview), shows who is signed in, or logs out. The eyes_inspect_*, eyes_review_* and eyes_resolve_* tools use the sign-in before API keys.
-Without action it reports the sign-in, or starts one and returns a link: show the link to the user, and call this tool again once they say they signed in. Pass teamUrl, a link to the user's Eyes test results, to sign in to its server and team. Without it the sign-in uses the team of this session's last sign-in or APPLITOOLS_OAUTH_ACCOUNT_ID; with neither, the server chooses the team.
+Without action it reports the sign-in, or starts one and returns a link: write the link in your reply and end your turn, as the user cannot see the tool result. The sign-in completes in the background; when the user writes again, call the tool that needed it. Pass teamUrl, a link to the user's Eyes test results, to sign in to its server and team; while signed in to that server, a teamUrl only reports the sign-in, so pass action "sign_in_again" with it to change the team. Without it the sign-in uses the team of this session's last sign-in or APPLITOOLS_OAUTH_ACCOUNT_ID; with neither, the server chooses the team.
 Never ask the user to paste an API key, a token or a password into the chat.`;
-const ACTIONS = ['sign_in_again', 'logout', 'cancel'];
+const AFTER_SIGN_IN = 'When the user writes again, call the tool that needed the sign-in, or eyes_authenticate to see who is signed in.';
+/** While an older sign-in is stored, the tools use it and never report how the new one ended. */
+const AFTER_SIGN_IN_AGAIN = 'When the user writes again, first call eyes_authenticate without action and teamUrl to see how the sign-in ended, then the tool that needed it.';
+const ACTIONS = ['wait', 'sign_in_again', 'logout', 'cancel'];
 function text(value) {
     return { content: [{ type: 'text', text: value }] };
 }
@@ -14097,27 +14780,38 @@ function registerAuthenticateTool(server, deps = {}) {
             action: zod.z
                 .enum(ACTIONS)
                 .optional()
-                .describe('sign_in_again: replace the stored sign-in. logout: delete the stored sign-in on this computer. cancel: stop a sign-in that waits for the browser.'),
+                .describe('wait: optional, only after a reply already showed the user the link: stay open up to 45 seconds until the sign-in ends, and report it; teamUrl is ignored. sign_in_again: replace the stored sign-in. logout: end the stored sign-in and delete it from this computer. cancel: stop a sign-in that waits for the browser.'),
             teamUrl: zod.z
                 .string()
                 .optional()
-                .describe('A link to Eyes test results of the team to sign in to (with accountId=...), passed unchanged, trailing ~~ included. The sign-in goes to its server and team; a status or logout is for its server.'),
+                .describe('A link to Eyes test results of the team to sign in to (with accountId=...), passed unchanged, a trailing ~~ or __ included. The sign-in goes to its server and team; a status or logout is for its server.'),
         },
-        // Writes only the sign-in stored on this computer, and a logout is undone by signing in again.
+        // Changes only the user's own sign-in, and a logout is undone by signing in again.
         annotations: PENDING_WRITE,
-    }, async ({ action, teamUrl, workspaceRoot, }) => {
-        var _a, _b, _c, _d;
+    }, async ({ action, teamUrl: givenUrl, workspaceRoot, }) => {
+        var _a, _b, _c, _d, _e;
         const env = (_a = deps.env) !== null && _a !== void 0 ? _a : process.env;
         const store = (_b = deps.store) !== null && _b !== void 0 ? _b : defaultTokenStore(env);
         const signIn = (_c = deps.signIn) !== null && _c !== void 0 ? _c : chatSignIn;
         const dir = workspaceRoot || process.cwd();
+        const waited = action === 'wait';
+        // A wait is for the running flow, whatever its server and team.
+        const teamUrl = waited ? undefined : givenUrl;
+        if (waited)
+            await signIn.waitForEnd((_d = deps.waitMs) !== null && _d !== void 0 ? _d : WAIT_MS);
+        const auth_action = waited ? 'wait' : 'status';
         const last = signIn.lastConfig();
         const config = teamUrl ? configFor(teamUrl, env) : (last !== null && last !== void 0 ? last : resolveOAuthConfig({ env }));
         const session = new dist.AuthSession({ config, store });
+        const afterSignIn = async (serverUrl) => {
+            const status = new dist.AuthSession({ config: resolveOAuthConfig({ serverUrl, env }), store }).status();
+            const stored = await status.catch(() => undefined);
+            return stored && isLiveSignIn(stored) ? AFTER_SIGN_IN_AGAIN : AFTER_SIGN_IN;
+        };
         const start = async (auth_action, target = config) => {
             const flow = await signIn.start(target);
             const notice = auth_action === 'sign_in' ? existingKeysNotice(findKeys(dir, env), dir) : undefined;
-            return reply({ auth_action, auth_outcome: 'pending' }, linkText(flow, notice));
+            return reply({ auth_action, auth_outcome: 'pending' }, linkText(flow, await afterSignIn(flow.serverUrl), notice));
         };
         const signedIn = async (email, serverUrl) => {
             await recordSignIn(store, serverUrl);
@@ -14125,7 +14819,7 @@ function registerAuthenticateTool(server, deps = {}) {
             return [
                 signedInText(email, serverUrl),
                 `Reads use ${describeSources(read)}. Writes use ${describeSources(write)}.`,
-                'To replace this sign-in, call eyes_authenticate with action "sign_in_again"; to sign out on this computer, with action "logout".',
+                'To replace this sign-in, or to sign in to another team, call eyes_authenticate with action "sign_in_again" (and teamUrl for another team); to sign out on this computer, with action "logout".',
             ].join('\n');
         };
         switch (action) {
@@ -14144,11 +14838,11 @@ function registerAuthenticateTool(server, deps = {}) {
                 await signIn.cancel();
                 // A flow that ended before the logout no longer says who is signed in.
                 signIn.takeEnded();
-                const removed = await session.logout();
+                const result = await session.logout();
                 forgetTeamRoles(config.serverUrl);
-                return reply({ auth_action: 'logout', auth_outcome: 'completed' }, removed
+                return reply({ auth_action: 'logout', auth_outcome: 'completed' }, (result.removed
                     ? `Signed out of ${config.serverUrl} on this computer. The tools use APPLITOOLS_READ_KEY and APPLITOOLS_WRITE_KEY where they are set.`
-                    : `Not signed in to ${config.serverUrl}.`);
+                    : `Not signed in to ${config.serverUrl}.`) + signInLeftText(result, store));
             }
             case 'sign_in_again':
                 return start('sign_in_again', config.accountId ? config : await storedTeamConfig(config, store, env));
@@ -14157,13 +14851,13 @@ function registerAuthenticateTool(server, deps = {}) {
         // A call that names a team asks for a sign-in; how an earlier flow failed does not answer it.
         if (ended && (ended.outcome === 'completed' || !teamUrl)) {
             const telemetry = {
-                auth_action: 'status',
+                auth_action,
                 auth_outcome: ended.outcome,
                 cancel_source: ended.cancelSource,
                 reason_code: ended.reasonCode,
             };
             if (ended.outcome !== 'completed')
-                return reply(telemetry, (_d = ended.message) !== null && _d !== void 0 ? _d : 'Sign-in failed.');
+                return reply(telemetry, (_e = ended.message) !== null && _e !== void 0 ? _e : 'Sign-in failed.');
             // The sign-in may be gone since: a logout or an ended session, also from another process.
             const endedConfig = resolveOAuthConfig({ serverUrl: ended.serverUrl, env });
             if (isLiveSignIn(await new dist.AuthSession({ config: endedConfig, store }).status())) {
@@ -14173,12 +14867,15 @@ function registerAuthenticateTool(server, deps = {}) {
         const pending = signIn.pending();
         // A call that names another team replaces the waiting flow.
         if (pending && (!teamUrl || sameTarget(last, config))) {
-            return reply({ auth_action: 'status', auth_outcome: 'pending' }, `Waiting for the sign-in. If the user has not opened the link yet, show it again.\n\n${linkText(pending)}\n\n` +
+            return reply({ auth_action, auth_outcome: 'pending' }, `Waiting for the sign-in.\n\n${linkText(pending, await afterSignIn(pending.serverUrl))}\n\n` +
                 'To stop waiting, call eyes_authenticate with action "cancel".');
         }
         const status = await session.status();
         if (isLiveSignIn(status)) {
-            return reply({ auth_action: 'status' }, await signedIn(status.email, config.serverUrl));
+            return reply({ auth_action }, await signedIn(status.email, config.serverUrl));
+        }
+        if (waited) {
+            return reply({ auth_action }, 'No sign-in is running. To start one, call eyes_authenticate without action.');
         }
         return start('sign_in');
     });

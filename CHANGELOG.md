@@ -5,6 +5,21 @@ All notable changes to the Applitools Eyes MCP will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.12.0...js/mcp@0.13.0) (2026-12-29)
+
+
+### Features
+
+* end the sign-in on the server on log out | AD-18368 ([#4788](https://github.com/Applitools-Dev/sdk/issues/4788)) ([98bfb75](https://github.com/Applitools-Dev/sdk/commit/98bfb75ba066697049e1b7496240e513aaa997c2))
+* keep the sign-in in the OS keychain | AD-18931 ([#4739](https://github.com/Applitools-Dev/sdk/issues/4739)) ([0239d13](https://github.com/Applitools-Dev/sdk/commit/0239d13c7283eb6e917ff1e1e530bfb454bde28f))
+* show the sign-in link and end the turn, and retry a clipped team id | AD-18914 ([#4768](https://github.com/Applitools-Dev/sdk/issues/4768)) ([ffc25b1](https://github.com/Applitools-Dev/sdk/commit/ffc25b101db625b71cb644cb2dc4791e0c5e1a56))
+* sign-in result pages from the Figma design | AD-18368 ([#4769](https://github.com/Applitools-Dev/sdk/issues/4769)) ([61aebd8](https://github.com/Applitools-Dev/sdk/commit/61aebd8e291df0e1d230be825c5633d98564efb3))
+
+
+### Bug Fixes
+
+* answer a used or expired sign-in link | AD-19384 ([#4791](https://github.com/Applitools-Dev/sdk/issues/4791)) ([fb2a048](https://github.com/Applitools-Dev/sdk/commit/fb2a04862a132cd0ddc88abe1668db5c1691f232))
+
 ## [0.12.0](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.11.1...js/mcp@0.12.0) (2026-12-28)
 
 
