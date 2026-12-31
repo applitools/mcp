@@ -9,10 +9,10 @@ var path = require('node:path');
 var require$$0$1 = require('node:buffer');
 var crypto = require('node:crypto');
 var require$$2$1 = require('node:http');
-var readline = require('node:readline');
 var dotenv = require('dotenv');
 var req = require('@applitools/req');
 var zlib = require('node:zlib');
+var readline = require('node:readline');
 var logger$1 = require('@applitools/logger');
 var coreBase = require('@applitools/core-base');
 var node_url = require('node:url');
@@ -21,6 +21,7 @@ var stdio_js = require('@modelcontextprotocol/sdk/server/stdio.js');
 var utils = require('@applitools/utils');
 var node_async_hooks = require('node:async_hooks');
 var zod = require('zod');
+var promises = require('node:timers/promises');
 var image = require('@applitools/image');
 
 function _interopNamespaceDefault(e) {
@@ -259,13 +260,15 @@ var oauthClient = {};
 
 (function (exports) {
 	Object.defineProperty(exports, "__esModule", { value: true });
-	exports.accessTokenClaims = exports.accessTokenExpiry = exports.revokeRefreshToken = exports.refreshTokens = exports.exchangeCode = exports.buildAuthorizeUrl = exports.REVOKE_TIMEOUT_MS = exports.REQUEST_TIMEOUT_MS = void 0;
+	exports.accessTokenClaims = exports.accessTokenExpiry = exports.revokeRefreshToken = exports.refreshTokens = exports.exchangeCode = exports.fetchServerTime = exports.buildAuthorizeUrl = exports.SERVER_TIME_TIMEOUT_MS = exports.REVOKE_TIMEOUT_MS = exports.REQUEST_TIMEOUT_MS = void 0;
 	const buffer_1 = require$$0$1;
 	const errors_1 = errors;
 	/** How long one token request may take. */
 	exports.REQUEST_TIMEOUT_MS = 10000;
 	/** Shorter than a token request: the user waits for the log out, and it completes without the server. */
 	exports.REVOKE_TIMEOUT_MS = 5000;
+	/** Short: the user waits for the link, and it works without expires_at. */
+	exports.SERVER_TIME_TIMEOUT_MS = 2000;
 	/** Used when neither the token's exp nor expires_in gives a lifetime. */
 	const DEFAULT_EXPIRES_IN_SEC = 900;
 	function buildAuthorizeUrl(config, params) {
@@ -278,12 +281,31 @@ var oauthClient = {};
 	        redirect_uri: params.redirectUri,
 	        scope: config.scope,
 	        state: params.state,
+	        ...(params.expiresAt === undefined ? {} : { expires_at: String(Math.floor(params.expiresAt / 1000)) }),
 	        code_challenge: params.codeChallenge,
 	        code_challenge_method: 'S256',
 	    }).toString();
 	    return url.toString();
 	}
 	exports.buildAuthorizeUrl = buildAuthorizeUrl;
+	/** The server's clock in epoch milliseconds, from the Date header of any answer, or undefined. */
+	async function fetchServerTime(config, fetchFn = fetch) {
+	    var _a;
+	    try {
+	        const response = await fetchFn(config.authorizeUrl, {
+	            method: 'HEAD',
+	            redirect: 'manual',
+	            cache: 'no-store',
+	            signal: AbortSignal.timeout(exports.SERVER_TIME_TIMEOUT_MS),
+	        });
+	        const time = Date.parse((_a = response.headers.get('date')) !== null && _a !== void 0 ? _a : '');
+	        return Number.isNaN(time) ? undefined : time;
+	    }
+	    catch {
+	        return undefined;
+	    }
+	}
+	exports.fetchServerTime = fetchServerTime;
 	function exchangeCode(config, params, options = {}) {
 	    const grant = {
 	        grant_type: 'authorization_code',
@@ -579,7 +601,7 @@ var session = {};
 	    }
 	    /** The new token becomes the current one; the previous team's token is kept while it is live. */
 	    merge(previous, next, usedRefreshToken) {
-	        var _a;
+	        var _a, _b;
 	        const teams = { ...previous.teams };
 	        if (previous.accountId && previous.accountId !== next.accountId) {
 	            teams[previous.accountId] = { accessToken: previous.accessToken, expiresAt: previous.expiresAt };
@@ -592,6 +614,9 @@ var session = {};
 	        const tokens = { ...next, refreshToken: (_a = next.refreshToken) !== null && _a !== void 0 ? _a : usedRefreshToken };
 	        if (previous.authVersion)
 	            tokens.authVersion = previous.authVersion;
+	        const signInTeam = (_b = previous.signInTeam) !== null && _b !== void 0 ? _b : previous.accountId;
+	        if (signInTeam)
+	            tokens.signInTeam = signInTeam;
 	        if (Object.keys(teams).length)
 	            tokens.teams = teams;
 	        return tokens;
@@ -641,14 +666,14 @@ var session = {};
 	}
 	exports.AuthSession = AuthSession;
 	/**
-	 * A team id is the base64 of 16 bytes: 22 characters and two padding characters, written as `==`,
-	 * `~~` or `__`. A link often loses the padding, so an id of this form is compared without it.
-	 * Any other id is compared as it is.
+	 * A complete team id is 22 characters and its ending: `~~` for older teams, `__` for newer ones. The server
+	 * takes only the complete id, so always send and store it as given. A link often loses the ending, so only
+	 * the comparison leaves it out. Any other id is compared as it is.
 	 */
-	const PADDED_TEAM_ID = /^([A-Za-z0-9+/_-]{22})[=~_]{0,2}$/;
+	const TEAM_ID = /^([A-Za-z0-9+/_-]{22})[=~_]{0,2}$/;
 	/** Whether two team ids name one team. */
 	function isSameTeam(a, b) {
-	    const key = (id) => { var _a, _b; return (_b = (_a = PADDED_TEAM_ID.exec(id)) === null || _a === void 0 ? void 0 : _a[1]) !== null && _b !== void 0 ? _b : id; };
+	    const key = (id) => { var _a, _b; return (_b = (_a = TEAM_ID.exec(id)) === null || _a === void 0 ? void 0 : _a[1]) !== null && _b !== void 0 ? _b : id; };
 	    return Boolean(a && b) && key(a) === key(b);
 	}
 	exports.isSameTeam = isSameTeam;
@@ -970,12 +995,15 @@ version$1.AUTH_VERSION = '0.1.0';
 	    // Registered before the first await, so a start that comes while the listener opens cancels this one.
 	    const registered = { cancel };
 	    running = registered;
+	    const { signal } = options;
+	    signal === null || signal === void 0 ? void 0 : signal.addEventListener('abort', cancel, { once: true });
+	    if (signal === null || signal === void 0 ? void 0 : signal.aborted)
+	        cancel();
 	    const codeVerifier = (0, pkce_1.createCodeVerifier)();
 	    const state = (0, pkce_1.createState)();
-	    const listener = await (0, loopback_1.startLoopbackListener)({
-	        expectedState: state,
-	        timeoutMs: (_a = options.timeoutMs) !== null && _a !== void 0 ? _a : exports.DEFAULT_SIGN_IN_TIMEOUT_MS,
-	    }).catch(error => {
+	    const timeoutMs = (_a = options.timeoutMs) !== null && _a !== void 0 ? _a : exports.DEFAULT_SIGN_IN_TIMEOUT_MS;
+	    const openedAt = performance.now();
+	    const listener = await (0, loopback_1.startLoopbackListener)({ expectedState: state, timeoutMs }).catch(error => {
 	        if (running === registered)
 	            running = undefined;
 	        throw error;
@@ -1010,7 +1038,7 @@ version$1.AUTH_VERSION = '0.1.0';
 	            await store.lock(config.serverUrl, async () => {
 	                if (cancelled)
 	                    throw new errors_1.SignInError('cancelled');
-	                await store.set(config.serverUrl, { ...tokens, authVersion: version_1.AUTH_VERSION });
+	                await store.set(config.serverUrl, { ...tokens, signInTeam: tokens.accountId, authVersion: version_1.AUTH_VERSION });
 	            });
 	            const claims = (0, oauth_client_1.accessTokenClaims)(tokens.accessToken);
 	            const email = typeof (claims === null || claims === void 0 ? void 0 : claims.email) === 'string' ? claims.email : undefined;
@@ -1033,18 +1061,23 @@ version$1.AUTH_VERSION = '0.1.0';
 	                running = undefined;
 	        }
 	    };
-	    const flow = {
-	        authorizeUrl: (0, oauth_client_1.buildAuthorizeUrl)(config, {
-	            redirectUri: listener.redirectUri,
-	            state,
-	            codeChallenge: (0, pkce_1.createCodeChallenge)(codeVerifier),
-	        }),
-	        result: complete(),
-	        cancel,
-	    };
+	    const result = complete();
 	    // The caller may await the result later; a failure before that must not be an unhandled rejection.
-	    flow.result.catch(() => undefined);
-	    return flow;
+	    result.catch(() => undefined);
+	    // The server's clock, not the local one: a slow local clock would make every link look expired.
+	    const serverTime = await Promise.race([(0, oauth_client_1.fetchServerTime)(config, options.fetch), cancellation.then(() => undefined)]);
+	    if (signal === null || signal === void 0 ? void 0 : signal.aborted) {
+	        await result.catch(() => undefined);
+	        throw new errors_1.SignInError('cancelled');
+	    }
+	    const expiresAt = serverTime === undefined ? undefined : serverTime - (performance.now() - openedAt) + timeoutMs;
+	    const authorizeUrl = (0, oauth_client_1.buildAuthorizeUrl)(config, {
+	        redirectUri: listener.redirectUri,
+	        state,
+	        codeChallenge: (0, pkce_1.createCodeChallenge)(codeVerifier),
+	        expiresAt,
+	    });
+	    return { authorizeUrl, result, cancel };
 	}
 	exports.startSignIn = startSignIn;
 	/**
@@ -1667,32 +1700,6 @@ keychainStore.KeychainTokenStore = KeychainTokenStore;
 	var version_1 = version$1;
 	Object.defineProperty(exports, "AUTH_VERSION", { enumerable: true, get: function () { return version_1.AUTH_VERSION; } }); 
 } (dist));
-
-const TOOL_NAMES = {
-    EYES_VERIFY_API_KEY: 'eyes_verify_api_key',
-    EYES_SETUP_PROJECT: 'eyes_setup_project',
-    EYES_SETUP_UFG: 'eyes_setup_ufg',
-    EYES_ADD_CHECKPOINTS: 'eyes_add_checkpoints_to_test',
-};
-/** Opt-in for the experimental tool set (`1`/`true`). Off by default; see `EXPERIMENTAL_TOOLS`. */
-const EXPERIMENTAL_ENV = 'APPLITOOLS_MCP_EXPERIMENTAL';
-/**
- * Opt-in for the `auth` command (`1`/`true`) until the backend accepts the MCP OAuth client. Named by
- * the beta flag rule, `BETA_v<release>_<4 random characters>`, renewed per release; never in public docs.
- */
-const AUTH_BETA_ENV = 'BETA_v0_11_0_OCBD';
-const DEFAULT_SERVER_URL = 'https://eyes.applitools.com';
-const TRANSPORT_MODE = 'stdio';
-const RESOURCE_URIS = {
-    DOCUMENTATION_README: 'mcp://documentation/readme.md',
-};
-const RESOURCE_METADATA = {
-    DOCUMENTATION_README: {
-        title: 'Applitools MCP Server - Complete Documentation',
-        description: 'Comprehensive guide covering setup, tools, usage patterns, best practices, and examples',
-        mimeType: 'text/markdown',
-    },
-};
 
 /**
  * Wraps already-resolved key strings. A getter throws a clear error if its key wasn't supplied —
@@ -4638,12 +4645,14 @@ function parseApplitoolsUrl(url) {
     const urlMatch = url.match(/^(https?:\/\/[^/]+)/);
     if (!urlMatch)
         throw new Error(`Invalid URL format: "${url}". ${ACCEPTED_FORMS}`);
+    // Without the query: the caller may have added the team id to a link the user gave without one.
+    const [shown] = url.split('?');
     if (BASELINE_PATH.test(url)) {
-        throw new Error(`"${url}" is a baseline URL, which names a baseline revision rather than a batch or session. ${ACCEPTED_FORMS}`);
+        throw new Error(`"${shown}" is a baseline URL, which names a baseline revision rather than a batch or session. ${ACCEPTED_FORMS}`);
     }
     const batchMatch = url.match(BATCH_PATH);
     if (!batchMatch)
-        throw new Error(`Invalid URL format: "${url}". ${ACCEPTED_FORMS}`);
+        throw new Error(`Invalid URL format: "${shown}". ${ACCEPTED_FORMS}`);
     const accountIdMatch = url.match(/accountId=([^&#]+)/);
     if (!accountIdMatch)
         throw new Error(`Missing accountId in URL: "${url}"`);
@@ -4651,7 +4660,7 @@ function parseApplitoolsUrl(url) {
     const sessionId = segmentAfterBatch && !ROUTE_SEGMENTS.has(segmentAfterBatch) ? segmentAfterBatch : null;
     return { baseUrl: urlMatch[1], batchId, sessionId, accountId: decodeAccountId(accountIdMatch[1]) };
 }
-// Link rewriters may percent-encode the `~~` padding; the id is interpolated into URLs unencoded,
+// Link rewriters may percent-encode the `~~` at the end of an id; the id is interpolated into URLs unencoded,
 // so take the decoded form only when it needs no re-encoding.
 function decodeAccountId(raw) {
     try {
@@ -4666,7 +4675,7 @@ function decodeAccountId(raw) {
 function parseSessionUrl(url) {
     const parsed = parseApplitoolsUrl(url);
     if (!parsed.sessionId) {
-        throw new Error('The input URL is a batch URL while a session URL is expected.');
+        throw new Error('The input URL is a batch URL while a session URL is expected. A session needs both IDs: {batchId}/{sessionId}.');
     }
     return parsed;
 }
@@ -4770,10 +4779,24 @@ function handleUnexpectedResponse() {
                 .clone()
                 .text()
                 .catch(() => '');
-            const message = `Request "${options?.name ?? request.url}" failed due to unexpected status ` +
+            const message = `Request "${options?.name ?? request.url.split('?')[0]}" failed due to unexpected status ` +
                 `${response.statusText}(${response.status})${body ? ` and body "${body}"` : ''}`;
             options?.logger?.error(message);
             throw new Error(message);
+        },
+    };
+}
+// The query holds the team id, which the user may never have given, and error texts reach the user and telemetry.
+function hideQuery() {
+    return {
+        // node-fetch quotes `response.url` when the body breaks off, after `afterError` can no longer run.
+        afterResponse({ response }) {
+            Object.defineProperty(response, 'url', { value: response.url.split('?')[0] });
+        },
+        afterError({ request, error }) {
+            const { search } = new URL(request.url);
+            if (search)
+                error.message = error.message.replaceAll(search, '');
         },
     };
 }
@@ -4887,6 +4910,7 @@ function makeReqResults({ serverUrl, apiKey, bearerToken, renewBearerToken, fetc
             isolateRetryPerRequest(),
             ...(bearer ? [bearer.hooks] : []),
             handleUnexpectedResponse(),
+            hideQuery(),
             guardDestination(),
         ],
         fetch,
@@ -5336,7 +5360,11 @@ async function getJsonDecidingAccess(keys, url, fetchImpl) {
 /** Fetches the raw Eyes session API response — no shaping. */
 async function fetchRawSession(options, fetchImpl = reqTransport) {
     const { baseUrl, batchId, sessionId, accountId, keys } = options;
-    return getJsonDecidingAccess(keys, `${baseUrl}/api/sessions/batches/${batchId}/${sessionId}?accountId=${accountId}`, fetchImpl);
+    const session = await getJsonDecidingAccess(keys, `${baseUrl}/api/sessions/batches/${batchId}/${sessionId}?accountId=${accountId}`, fetchImpl);
+    // The server answers 204 for a session the team does not have.
+    if (!session)
+        throw new Error('Session not found');
+    return session;
 }
 /** Fetches a session and shapes it via `sessions/session`'s `simplifySession`. */
 async function fetchSession(options, fetchImpl = reqTransport) {
@@ -5688,6 +5716,186 @@ async function fetchRawDiffs(rawSession, stepIndex, baseUrl, accountId, keys, de
     return rects;
 }
 
+const TOOL_NAMES = {
+    EYES_VERIFY_API_KEY: 'eyes_verify_api_key',
+    EYES_SETUP_PROJECT: 'eyes_setup_project',
+    EYES_SETUP_UFG: 'eyes_setup_ufg',
+    EYES_ADD_CHECKPOINTS: 'eyes_add_checkpoints_to_test',
+};
+/** Opt-in for the experimental tool set (`1`/`true`). Off by default; see `EXPERIMENTAL_TOOLS`. */
+const EXPERIMENTAL_ENV = 'APPLITOOLS_MCP_EXPERIMENTAL';
+const DEFAULT_SERVER_URL = 'https://eyes.applitools.com';
+const TRANSPORT_MODE = 'stdio';
+const RESOURCE_URIS = {
+    DOCUMENTATION_README: 'mcp://documentation/readme.md',
+};
+const RESOURCE_METADATA = {
+    DOCUMENTATION_README: {
+        title: 'Applitools MCP Server - Complete Documentation',
+        description: 'Comprehensive guide covering setup, tools, usage patterns, best practices, and examples',
+        mimeType: 'text/markdown',
+    },
+};
+
+function loadEnvFile(workingDirectory) {
+    const envPath = path__namespace.join(workingDirectory, '.env');
+    if (!fs__namespace.existsSync(envPath)) {
+        return {};
+    }
+    try {
+        const content = fs__namespace.readFileSync(envPath, 'utf-8');
+        const lines = content.split('\n');
+        let apiKey;
+        let serverUrl;
+        for (const line of lines) {
+            const trimmed = line.trim();
+            // Skip empty lines and comments
+            if (!trimmed || trimmed.startsWith('#')) {
+                continue;
+            }
+            // Parse KEY=VALUE
+            const match = trimmed.match(/^([^=]+)=(.*)$/);
+            if (!match)
+                continue;
+            const key = match[1].trim();
+            let value = match[2].trim();
+            // Remove quotes if present
+            if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+                value = value.slice(1, -1);
+            }
+            if (key === 'APPLITOOLS_API_KEY' && value) {
+                apiKey = value;
+            }
+            else if (key === 'APPLITOOLS_SERVER_URL' && value) {
+                serverUrl = value;
+            }
+        }
+        if (apiKey) {
+            return { apiKey, serverUrl, foundIn: '.env', keyFrom: 'env_file' };
+        }
+    }
+    catch {
+        // Silently ignore errors reading .env
+    }
+    return {};
+}
+/**
+ * Helper to resolve environment variable references in config files
+ * Checks if the content references an env var, then resolves from process.env or .env file
+ */
+function resolveEnvVarFromContent(content, envVarName, workingDirectory) {
+    // Check if content references the environment variable (with or without process.env prefix)
+    const patterns = [
+        new RegExp(`process\\.env\\.${envVarName}`, 'i'),
+        new RegExp(`${envVarName}(?!['"])`, 'i'), // Bare reference (not in quotes)
+    ];
+    const hasReference = patterns.some(pattern => pattern.test(content));
+    if (!hasReference) {
+        return undefined;
+    }
+    // Try to resolve the value: first from process.env, then from .env file
+    const envValue = process.env[envVarName];
+    if (envValue) {
+        return envValue;
+    }
+    // Fallback to .env file
+    const envResult = loadEnvFile(workingDirectory);
+    if (envVarName === 'APPLITOOLS_API_KEY') {
+        return envResult.apiKey;
+    }
+    else if (envVarName === 'APPLITOOLS_SERVER_URL') {
+        return envResult.serverUrl;
+    }
+    return undefined;
+}
+function loadConfigFile(configPath, fileName, workingDirectory) {
+    if (!fs__namespace.existsSync(configPath)) {
+        return {};
+    }
+    try {
+        const content = fs__namespace.readFileSync(configPath, 'utf-8');
+        // Search for apiKey and serverUrl in the file content
+        let apiKey;
+        let serverUrl;
+        let keyFrom = 'config';
+        // Pattern 1: apiKey: 'value' or apiKey: "value" (hardcoded values)
+        const apiKeyMatch = content.match(/apiKey\s*:\s*['"]([^'"]+)['"]/i);
+        if (apiKeyMatch) {
+            apiKey = apiKeyMatch[1];
+        }
+        // Pattern 2: serverUrl: 'value' or serverUrl: "value" (hardcoded values)
+        const serverUrlMatch = content.match(/serverUrl\s*:\s*['"]([^'"]+)['"]/i);
+        if (serverUrlMatch) {
+            serverUrl = serverUrlMatch[1];
+        }
+        // Pattern 3: Resolve environment variable references in config file
+        if (!apiKey) {
+            apiKey = resolveEnvVarFromContent(content, 'APPLITOOLS_API_KEY', workingDirectory);
+            // The same check resolveEnvVarFromContent makes before falling back to this directory's .env.
+            keyFrom = process.env.APPLITOOLS_API_KEY ? 'environment' : 'env_file';
+        }
+        if (!serverUrl) {
+            serverUrl = resolveEnvVarFromContent(content, 'APPLITOOLS_SERVER_URL', workingDirectory);
+        }
+        return apiKey ? { apiKey, serverUrl, foundIn: fileName, keyFrom } : { serverUrl };
+    }
+    catch {
+        // Silently ignore errors reading config file
+    }
+    return {};
+}
+/** The config files to check, in priority order. */
+function configFilesIn(workingDirectory) {
+    return [
+        // Applitools config files
+        { name: 'applitools.config.js', path: path__namespace.join(workingDirectory, 'applitools.config.js') },
+        { name: 'applitools.config.cjs', path: path__namespace.join(workingDirectory, 'applitools.config.cjs') },
+        { name: 'applitools.config.mjs', path: path__namespace.join(workingDirectory, 'applitools.config.mjs') },
+        { name: 'applitools.config.ts', path: path__namespace.join(workingDirectory, 'applitools.config.ts') },
+        // Playwright config files
+        { name: 'playwright.config.js', path: path__namespace.join(workingDirectory, 'playwright.config.js') },
+        { name: 'playwright.config.cjs', path: path__namespace.join(workingDirectory, 'playwright.config.cjs') },
+        { name: 'playwright.config.mjs', path: path__namespace.join(workingDirectory, 'playwright.config.mjs') },
+        { name: 'playwright.config.ts', path: path__namespace.join(workingDirectory, 'playwright.config.ts') },
+    ];
+}
+/** `serverUrl` of the first config file that sets one of an Applitools host, with or without a key. */
+function findConfigServerUrl(workingDirectory) {
+    for (const config of configFilesIn(workingDirectory)) {
+        const { serverUrl } = loadConfigFile(config.path, config.name, workingDirectory);
+        if (serverUrl && isTrustedEyesUrl(serverUrl))
+            return serverUrl;
+    }
+    return undefined;
+}
+function findApiKey(workingDirectory = process.cwd()) {
+    // 1. Check each config file in order (config files have priority over .env)
+    for (const config of configFilesIn(workingDirectory)) {
+        const result = loadConfigFile(config.path, config.name, workingDirectory);
+        if (result.apiKey) {
+            return result;
+        }
+    }
+    // 2. Check .env file as fallback
+    const envResult = loadEnvFile(workingDirectory);
+    if (envResult.apiKey) {
+        return envResult;
+    }
+    // 3. Check environment variables as final fallback
+    const envApiKey = process.env.APPLITOOLS_API_KEY;
+    const envServerUrl = process.env.APPLITOOLS_SERVER_URL;
+    if (envApiKey) {
+        return {
+            apiKey: envApiKey,
+            serverUrl: envServerUrl,
+            foundIn: 'environment variable',
+            keyFrom: 'environment',
+        };
+    }
+    // Not found
+    return {};
+}
+
 class MissingApiKeyError extends Error {
     constructor() {
         super('API key is missing. Please provide APPLITOOLS_API_KEY.');
@@ -5856,156 +6064,6 @@ class ApiClient {
     }
 }
 
-function loadEnvFile(workingDirectory) {
-    const envPath = path__namespace.join(workingDirectory, '.env');
-    if (!fs__namespace.existsSync(envPath)) {
-        return {};
-    }
-    try {
-        const content = fs__namespace.readFileSync(envPath, 'utf-8');
-        const lines = content.split('\n');
-        let apiKey;
-        let serverUrl;
-        for (const line of lines) {
-            const trimmed = line.trim();
-            // Skip empty lines and comments
-            if (!trimmed || trimmed.startsWith('#')) {
-                continue;
-            }
-            // Parse KEY=VALUE
-            const match = trimmed.match(/^([^=]+)=(.*)$/);
-            if (!match)
-                continue;
-            const key = match[1].trim();
-            let value = match[2].trim();
-            // Remove quotes if present
-            if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-                value = value.slice(1, -1);
-            }
-            if (key === 'APPLITOOLS_API_KEY' && value) {
-                apiKey = value;
-            }
-            else if (key === 'APPLITOOLS_SERVER_URL' && value) {
-                serverUrl = value;
-            }
-        }
-        if (apiKey) {
-            return { apiKey, serverUrl, foundIn: '.env', keyFrom: 'env_file' };
-        }
-    }
-    catch {
-        // Silently ignore errors reading .env
-    }
-    return {};
-}
-/**
- * Helper to resolve environment variable references in config files
- * Checks if the content references an env var, then resolves from process.env or .env file
- */
-function resolveEnvVarFromContent(content, envVarName, workingDirectory) {
-    // Check if content references the environment variable (with or without process.env prefix)
-    const patterns = [
-        new RegExp(`process\\.env\\.${envVarName}`, 'i'),
-        new RegExp(`${envVarName}(?!['"])`, 'i'), // Bare reference (not in quotes)
-    ];
-    const hasReference = patterns.some(pattern => pattern.test(content));
-    if (!hasReference) {
-        return undefined;
-    }
-    // Try to resolve the value: first from process.env, then from .env file
-    const envValue = process.env[envVarName];
-    if (envValue) {
-        return envValue;
-    }
-    // Fallback to .env file
-    const envResult = loadEnvFile(workingDirectory);
-    if (envVarName === 'APPLITOOLS_API_KEY') {
-        return envResult.apiKey;
-    }
-    else if (envVarName === 'APPLITOOLS_SERVER_URL') {
-        return envResult.serverUrl;
-    }
-    return undefined;
-}
-function loadConfigFile(configPath, fileName, workingDirectory) {
-    if (!fs__namespace.existsSync(configPath)) {
-        return {};
-    }
-    try {
-        const content = fs__namespace.readFileSync(configPath, 'utf-8');
-        // Search for apiKey and serverUrl in the file content
-        let apiKey;
-        let serverUrl;
-        let keyFrom = 'config';
-        // Pattern 1: apiKey: 'value' or apiKey: "value" (hardcoded values)
-        const apiKeyMatch = content.match(/apiKey\s*:\s*['"]([^'"]+)['"]/i);
-        if (apiKeyMatch) {
-            apiKey = apiKeyMatch[1];
-        }
-        // Pattern 2: serverUrl: 'value' or serverUrl: "value" (hardcoded values)
-        const serverUrlMatch = content.match(/serverUrl\s*:\s*['"]([^'"]+)['"]/i);
-        if (serverUrlMatch) {
-            serverUrl = serverUrlMatch[1];
-        }
-        // Pattern 3: Resolve environment variable references in config file
-        if (!apiKey) {
-            apiKey = resolveEnvVarFromContent(content, 'APPLITOOLS_API_KEY', workingDirectory);
-            // The same check resolveEnvVarFromContent makes before falling back to this directory's .env.
-            keyFrom = process.env.APPLITOOLS_API_KEY ? 'environment' : 'env_file';
-        }
-        if (!serverUrl) {
-            serverUrl = resolveEnvVarFromContent(content, 'APPLITOOLS_SERVER_URL', workingDirectory);
-        }
-        if (apiKey) {
-            return { apiKey, serverUrl, foundIn: fileName, keyFrom };
-        }
-    }
-    catch {
-        // Silently ignore errors reading config file
-    }
-    return {};
-}
-function findApiKey(workingDirectory = process.cwd()) {
-    // Define config file patterns to check (in priority order)
-    const configFiles = [
-        // Applitools config files
-        { name: 'applitools.config.js', path: path__namespace.join(workingDirectory, 'applitools.config.js') },
-        { name: 'applitools.config.cjs', path: path__namespace.join(workingDirectory, 'applitools.config.cjs') },
-        { name: 'applitools.config.mjs', path: path__namespace.join(workingDirectory, 'applitools.config.mjs') },
-        { name: 'applitools.config.ts', path: path__namespace.join(workingDirectory, 'applitools.config.ts') },
-        // Playwright config files
-        { name: 'playwright.config.js', path: path__namespace.join(workingDirectory, 'playwright.config.js') },
-        { name: 'playwright.config.cjs', path: path__namespace.join(workingDirectory, 'playwright.config.cjs') },
-        { name: 'playwright.config.mjs', path: path__namespace.join(workingDirectory, 'playwright.config.mjs') },
-        { name: 'playwright.config.ts', path: path__namespace.join(workingDirectory, 'playwright.config.ts') },
-    ];
-    // 1. Check each config file in order (config files have priority over .env)
-    for (const config of configFiles) {
-        const result = loadConfigFile(config.path, config.name, workingDirectory);
-        if (result.apiKey) {
-            return result;
-        }
-    }
-    // 2. Check .env file as fallback
-    const envResult = loadEnvFile(workingDirectory);
-    if (envResult.apiKey) {
-        return envResult;
-    }
-    // 3. Check environment variables as final fallback
-    const envApiKey = process.env.APPLITOOLS_API_KEY;
-    const envServerUrl = process.env.APPLITOOLS_SERVER_URL;
-    if (envApiKey) {
-        return {
-            apiKey: envApiKey,
-            serverUrl: envServerUrl,
-            foundIn: 'environment variable',
-            keyFrom: 'environment',
-        };
-    }
-    // Not found
-    return {};
-}
-
 // Saved the first time a .env overrides a workspace name, so the launch value comes back once no
 // chosen .env defines it. Kept here so credential loading can read it without importing env-loader.
 const workspaceLaunchValues = new Map();
@@ -6142,7 +6200,7 @@ function log$1(level, ...args) {
 }
 let signInToken;
 let signInFetch;
-/** Set at server start with the auth beta on: the sign-in's token for a server, for the events of a user without an API key. */
+/** Set at server start: the sign-in's token for a server, for the events of a user without an API key. */
 function setTelemetrySignIn(provider, fetch) {
     signInToken = provider;
     signInFetch = fetch;
@@ -6204,15 +6262,55 @@ async function externalLog(eventName, data, level = 'Notice') {
     }
 }
 
-// The client the test sites register (testeyes, testaieyes); production does not accept it yet.
+function fixEyesUrl(url) {
+    return url.replace(/eyesapi\./gi, 'eyes.');
+}
+/**
+ * Build the canonical Eyes dashboard URL for a single test session.
+ *
+ * Output shape: `{serverUrl}/app/test-results/{batchId}/{sessionId}[?accountId={accountId}]`
+ *
+ * Nothing is appended after the accountId: a `~~` or `__` at the end of the URL is
+ * a part of the accountId, which arrives complete from the server.
+ *
+ * `accountId` is optional because not every caller has one to hand (the
+ * batch-results-API flow authenticates by API key alone); pass it whenever
+ * the URL was itself derived from a parsed accountId, so review round-trips
+ * stay tied to the account they came from.
+ */
+function buildSessionUrl$1(serverUrl, batchId, sessionId, accountId) {
+    const accountIdQuery = accountId ? `?accountId=${accountId}` : '';
+    return `${serverUrl}/app/test-results/${batchId}/${sessionId}${accountIdQuery}`;
+}
+/**
+ * Build the canonical Eyes dashboard URL for a whole batch.
+ *
+ * Output shape: `{serverUrl}/app/test-results/{batchId}[/?accountId={accountId}]`
+ */
+function buildBatchUrl$1(serverUrl, batchId, accountId) {
+    return accountId
+        ? `${serverUrl}/app/test-results/${batchId}/?accountId=${accountId}`
+        : `${serverUrl}/app/test-results/${batchId}`;
+}
+
 const DEFAULT_CLIENT_ID = 'mcp-client';
 const KEYCHAIN_SERVICE = 'applitools-mcp';
+/** APPLITOOLS_SERVER_URL as the server to sign in to: the SDKs' `eyesapi` host is for test runs only. */
+function envServerUrl(env = process.env) {
+    return fixEyesUrl(env.APPLITOOLS_SERVER_URL || DEFAULT_SERVER_URL);
+}
+/** The server when a call names none. Reads and the sign-in share this order, so both go to the same server. */
+function serverWithoutLink(dir, env = process.env) {
+    if (env.APPLITOOLS_SERVER_URL)
+        return envServerUrl(env);
+    return fixEyesUrl(lastSignInServer(env) || findConfigServerUrl(dir) || DEFAULT_SERVER_URL);
+}
 /** The OAuth settings for one server, from the arguments and the environment. */
 function resolveOAuthConfig(options = {}) {
     var _a;
     const env = (_a = options.env) !== null && _a !== void 0 ? _a : process.env;
     return dist.createOAuthConfig({
-        serverUrl: options.serverUrl || env.APPLITOOLS_SERVER_URL || DEFAULT_SERVER_URL,
+        serverUrl: options.serverUrl || envServerUrl(env),
         clientId: env.APPLITOOLS_OAUTH_CLIENT_ID || DEFAULT_CLIENT_ID,
         scope: env.APPLITOOLS_OAUTH_SCOPE,
         authorizeUrl: env.APPLITOOLS_OAUTH_AUTHORIZE_URL,
@@ -6223,14 +6321,44 @@ function resolveOAuthConfig(options = {}) {
     });
 }
 /**
- * A team id as `account_id`, as written: the server compares ids exactly, and team ids end in `~~`
- * or `__`, never `==`. A clipped id (no padding) is sent as it is, and the server refuses it.
+ * A team id as `account_id`, as written: the server compares ids exactly, the ending (`~~` for older teams,
+ * `__` for newer ones) included. An id that lost its ending is sent as it is, and the server refuses it.
  */
 function authorizeAccountId(accountId) {
     return accountId || undefined;
 }
 function defaultAuthDir(env = process.env) {
     return env.APPLITOOLS_MCP_AUTH_DIR || path.join(os.homedir(), '.applitools', 'mcp');
+}
+// A file of its own: the token store cannot list its servers. Holds only the server's address.
+const lastServerFile = (env) => path.join(defaultAuthDir(env), 'last-server');
+/** The server of the last completed sign-in, until a log out from it. */
+function lastSignInServer(env = process.env) {
+    try {
+        return dist.normalizeServerUrl(fs.readFileSync(lastServerFile(env), 'utf8'));
+    }
+    catch {
+        return undefined;
+    }
+}
+function rememberSignInServer(serverUrl, env = process.env) {
+    try {
+        fs.mkdirSync(defaultAuthDir(env), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(lastServerFile(env), serverUrl, { mode: 0o600 });
+    }
+    catch (error) {
+        log$1('warn', `Could not save the server of the sign-in: ${error.message}`);
+    }
+}
+function forgetSignInServer(serverUrl, env = process.env) {
+    if (lastSignInServer(env) !== serverUrl)
+        return;
+    try {
+        fs.rmSync(lastServerFile(env), { force: true });
+    }
+    catch (error) {
+        log$1('warn', `Could not delete the server of the sign-in: ${error.message}`);
+    }
 }
 const KEYCHAIN_TIMEOUT_ADVICE = 'To keep the sign-in in a file instead, set APPLITOOLS_MCP_AUTH_DIR to a folder and sign in again.';
 const stores = new Map();
@@ -6272,9 +6400,8 @@ function userOf(token) {
     const user = [claims === null || claims === void 0 ? void 0 : claims.email, claims === null || claims === void 0 ? void 0 : claims.sub].find(claim => typeof claim === 'string' && claim);
     return crypto.scryptSync(user !== null && user !== void 0 ? user : token, SALT, 8, { N: 1024 }).toString('hex');
 }
-/** `team` with `~` read as `=`, so both spellings of the padding share one entry. */
 function cacheKey(serverUrl, token, team) {
-    return `${dist.normalizeServerUrl(serverUrl)} ${userOf(token)} ${team.replace(/~/g, '=')}`;
+    return `${dist.normalizeServerUrl(serverUrl)} ${userOf(token)} ${team}`;
 }
 /**
  * The role on the team (`accountId`) of a tool URL, from `userinfo` read with the sign-in's token.
@@ -6303,7 +6430,7 @@ async function teamMembership(url, token, deps = {}) {
         return undefined;
     const wanted = parsed.searchParams.get('accountId');
     const found = wanted
-        ? accounts.filter(account => account.accountId === wanted.replace(/~/g, '='))
+        ? accounts.filter(account => account.accountId === wanted)
         : accounts.filter(account => account.isCurrent);
     const matches = found.length ? found : wanted ? accounts.filter(account => dist.isSameTeam(account.accountId, wanted)) : [];
     const membership = matches.length === 1 ? roleOf(matches[0]) : wanted && !matches.length ? 'not_member' : undefined;
@@ -6343,8 +6470,8 @@ function forgetTeamRoles(url, deps = {}) {
             cache.delete(key);
 }
 /**
- * The id userinfo lists for the URL's team when the URL writes it another way (clipped or with other
- * padding): the server takes a team change only with the exact id. Undefined when none or several match.
+ * The complete id userinfo lists for the URL's team when the URL's id lost its ending or has another one:
+ * the server takes a team change only with the complete id. Undefined when none or several match.
  */
 async function listedTeamId(url, token, deps = {}) {
     const wanted = new URL(url).searchParams.get('accountId');
@@ -6355,7 +6482,7 @@ async function listedTeamId(url, token, deps = {}) {
     return matches.length === 1 ? matches[0].accountId : undefined;
 }
 function roleOf(account) {
-    const role = { team: account.accountName || account.accountId, viewer: account.isViewer };
+    const role = { team: account.accountName || undefined, viewer: account.isViewer };
     return account.isDisabled ? { ...role, disabled: true } : role;
 }
 /**
@@ -6410,19 +6537,15 @@ function pageAccessFor(serverUrl, deps = {}) {
     };
 }
 
-/** A team id: 22 base64 characters and up to two of padding, written as `=`, `~` or `_`, or none. */
+/** A team id: 22 characters and its ending (`~~` for older teams, `__` for newer ones), which a link may have lost. */
 const TEAM_ID = /^[A-Za-z0-9+/_-]{22}[=~_]{0,2}$/;
 /** A tool call gets a token valid this long; past that, the next request starts a background refresh. */
 const TOOL_MIN_VALIDITY_MS = 5 * 60000;
-function isAuthBetaOn(env = process.env) {
-    var _a;
-    return ['1', 'true'].includes(((_a = env[AUTH_BETA_ENV]) !== null && _a !== void 0 ? _a : '').toLowerCase());
-}
-/** The stored sign-in for the server of a tool URL. Undefined when the auth beta is off or the URL is not a trusted Eyes URL. */
+/** The stored sign-in for the server of a tool URL. Undefined when the URL is not a trusted Eyes URL. */
 function sessionFor(url, deps) {
     var _a, _b;
     const env = (_a = deps.env) !== null && _a !== void 0 ? _a : process.env;
-    if (!isAuthBetaOn(env) || !isTrustedEyesUrl(url))
+    if (!isTrustedEyesUrl(url))
         return undefined;
     const parsed = new URL(url);
     const session = new dist.AuthSession({
@@ -6452,6 +6575,29 @@ async function expectedSignIn(url, deps = {}) {
     const status = await liveSignIn(url, deps).catch(() => undefined);
     return status && { authVersion: status.authVersion };
 }
+/**
+ * A tool URL without `accountId`, with the stored sign-in's team added. Undefined when the URL names a
+ * team or no batch, there is no sign-in, or the store fails: the call then goes on as given and reports that itself.
+ */
+async function withSignInTeam(url, deps = {}) {
+    var _a, _b;
+    try {
+        const found = sessionFor(url, deps);
+        if (!found || found.parsed.searchParams.get('accountId'))
+            return undefined;
+        const tokens = await ((_a = deps.store) !== null && _a !== void 0 ? _a : defaultTokenStore()).get(found.session.serverUrl);
+        const team = (_b = tokens === null || tokens === void 0 ? void 0 : tokens.signInTeam) !== null && _b !== void 0 ? _b : tokens === null || tokens === void 0 ? void 0 : tokens.accountId;
+        if (!team)
+            return undefined;
+        found.parsed.searchParams.set('accountId', team);
+        // An error on a link that is not a batch or session repeats the link: it must not get the id.
+        parseApplitoolsUrl(found.parsed.href);
+        return found.parsed.href;
+    }
+    catch {
+        return undefined;
+    }
+}
 /** A stored sign-in the tools can use: its token is live or can be refreshed. */
 function isLiveSignIn(status) {
     return status.signedIn && (status.canRefresh || !status.expired);
@@ -6468,17 +6614,21 @@ class TeamRefusedError extends Error {
 class SignInEndedError extends Error {
 }
 /** The text for a sign-in that cannot give a token: how to sign in again, or what to use instead. */
-function signInEnded(error, session) {
-    const command = `${AUTH_BETA_ENV}=1 npx @applitools/mcp auth --server-url ${session.serverUrl}`;
+function signInEnded(error, session, signInTeam) {
+    const command = `npx @applitools/mcp auth --server-url ${session.serverUrl}`;
     if (!error.accountId) {
         return new SignInEndedError(`${error.message}. Sign in again: call the eyes_authenticate tool, or run \`${command}\`. Or set APPLITOOLS_READ_KEY (and APPLITOOLS_WRITE_KEY for changes).`);
+    }
+    // `sign_in_again` asks for this same team, so only a log out lets the server choose another one.
+    if (signInTeam && dist.isSameTeam(signInTeam, error.accountId)) {
+        return new TeamRefusedError(`The sign-in for ${session.serverUrl} cannot get a token for the team you signed in to: you are not in this team any more, or the sign-in expired. Call the eyes_authenticate tool with action "logout" and teamUrl "${session.serverUrl}", then with only this teamUrl to sign in. Or use a full link of another team. Or set APPLITOOLS_READ_KEY to use a key for this team.`);
     }
     // With a read key a tool call uses the keys instead (`toolAccess`).
     return new TeamRefusedError(`${error.message}. Sign in again: call the eyes_authenticate tool with action "sign_in_again" and teamUrl set to this URL, or run \`${command} --account-id ${error.accountId}\`. Or set APPLITOOLS_READ_KEY to use a key for this team.`);
 }
 /**
- * The sign-in's access token for the server and team (`accountId`) of a tool URL. Undefined when the
- * auth beta is off, the URL is not a trusted Eyes URL, or the user has not signed in to that server.
+ * The sign-in's access token for the server and team (`accountId`) of a tool URL. Undefined when
+ * the URL is not a trusted Eyes URL or the user has not signed in to that server.
  */
 async function signedInBearer(url, deps = {}) {
     var _a, _b;
@@ -6501,6 +6651,7 @@ async function signedInBearer(url, deps = {}) {
         return current && listedTeamId(url, current.accessToken, { fetch: deps.fetch });
     };
     const getToken = async (rejected) => {
+        var _a;
         try {
             return await session.getToken(accountId, TOOL_MIN_VALIDITY_MS, rejected);
         }
@@ -6513,7 +6664,8 @@ async function signedInBearer(url, deps = {}) {
                 accountId = listed;
                 return getToken();
             }
-            throw signInEnded(error, session);
+            const stored = await ((_a = deps.store) !== null && _a !== void 0 ? _a : defaultTokenStore()).get(session.serverUrl).catch(() => undefined);
+            throw signInEnded(error, session, stored === null || stored === void 0 ? void 0 : stored.signInTeam);
         }
     };
     const token = await getToken();
@@ -6572,18 +6724,22 @@ async function telemetryToken(serverUrl, deps = {}) {
         return undefined;
     }
 }
+/** For a team without a name: its id is not shown. */
+const THIS_TEAM = 'this team';
 /**
  * The team of a tool URL that the stored sign-in can only read, or undefined: an editor on an enabled
  * team, no sign-in, or a role that cannot be told (the server then decides). A sign-in that fails
  * here fails the call itself with its own text.
  */
 async function viewOnlyTeam(url, deps = {}) {
+    var _a;
     try {
         const bearer = await signedInBearer(url, deps);
         const role = bearer && (await teamRole(url, bearer(), deps.roles));
+        const team = (_a = role === null || role === void 0 ? void 0 : role.team) !== null && _a !== void 0 ? _a : THIS_TEAM;
         if (role === null || role === void 0 ? void 0 : role.disabled)
-            return { team: role.team, role: 'disabled' };
-        return (role === null || role === void 0 ? void 0 : role.viewer) ? { team: role.team, role: 'viewer' } : undefined;
+            return { team, role: 'disabled' };
+        return (role === null || role === void 0 ? void 0 : role.viewer) ? { team, role: 'viewer' } : undefined;
     }
     catch (error) {
         if (error instanceof SignInEndedError)
@@ -6593,14 +6749,16 @@ async function viewOnlyTeam(url, deps = {}) {
 }
 /**
  * The credentials of one tool call. With a read key, a team the user is not in (by `userinfo`, or a
- * refused team change) is read with the keys for the whole call. With a write key, a team the sign-in
- * can only view is written with the key. A sign-in that ended for the current team fails the call.
+ * refused team change), a store that cannot be read and a keychain that does not answer mean the keys for the whole call.
+ * With a write key, a team the sign-in can only view is written with the key. A sign-in that ended for
+ * the current team fails the call.
  */
 async function toolAccess(url, keys, deps = {}) {
-    if (keys.readKey && (await notInTeam(url, deps)))
+    if (keys.readKey && ((await unreadableStore(url, deps)) || (await notInTeam(url, deps))))
         return { writeByToken: false };
     const bearer = await signedInBearer(url, deps).catch(error => {
-        if (error instanceof TeamRefusedError && keys.readKey)
+        const keysCanServe = error instanceof TeamRefusedError || error instanceof dist.KeychainTimeoutError;
+        if (keysCanServe && keys.readKey)
             return undefined;
         throw error;
     });
@@ -6608,6 +6766,13 @@ async function toolAccess(url, keys, deps = {}) {
         return { writeByToken: false };
     const role = keys.writeKey ? await teamRole(url, bearer(), deps.roles) : undefined;
     return { bearer, writeByToken: !(role === null || role === void 0 ? void 0 : role.viewer) && !(role === null || role === void 0 ? void 0 : role.disabled) };
+}
+/** Whether the first read of the stored sign-in fails, as in a container whose home folder is not the user's. */
+async function unreadableStore(url, deps) {
+    const found = sessionFor(url, deps);
+    if (!found)
+        return false;
+    return found.session.status().then(() => false, error => error instanceof dist.TokenStorageError);
 }
 /**
  * Whether `userinfo`, read with the current team's token (so no team change is tried), lists the
@@ -6635,11 +6800,15 @@ function readOnlyTexts({ team, role }) {
 }
 /** The team to name after the server refused a signed-in write; the cached roles go, so the next call reads them again. */
 async function refusedTeam(url, deps = {}) {
-    var _a, _b;
+    var _a;
     forgetTeamRoles(url, deps.roles);
+    return (_a = (await teamNameOf(url, deps))) !== null && _a !== void 0 ? _a : THIS_TEAM;
+}
+/** The name of a tool URL's team; undefined when it cannot be read or the team has none. */
+async function teamNameOf(url, deps = {}) {
     const bearer = await signedInBearer(url, deps).catch(() => undefined);
     const role = bearer && (await teamRole(url, bearer(), deps.roles));
-    return (_b = (_a = role === null || role === void 0 ? void 0 : role.team) !== null && _a !== void 0 ? _a : new URL(url).searchParams.get('accountId')) !== null && _b !== void 0 ? _b : 'this team';
+    return role === null || role === void 0 ? void 0 : role.team;
 }
 
 const KEYS = { read: 'APPLITOOLS_READ_KEY', write: 'APPLITOOLS_WRITE_KEY' };
@@ -6676,11 +6845,9 @@ function existingKeysNotice(found, cwd, signedIn = false) {
         'The keys are still used where the sign-in cannot read or write.');
 }
 /** What the inspect, review and resolve tools use for reads and for writes, in order, without values. */
-async function accessSources(dir, deps, serverUrl) {
-    var _a, _b;
-    if (deps === void 0) { deps = {}; }
-    if (serverUrl === void 0) { serverUrl = ((_a = deps.env) !== null && _a !== void 0 ? _a : process.env).APPLITOOLS_SERVER_URL || DEFAULT_SERVER_URL; }
-    const env = (_b = deps.env) !== null && _b !== void 0 ? _b : process.env;
+async function accessSources(dir, deps = {}, serverUrl = envServerUrl(deps.env)) {
+    var _a;
+    const env = (_a = deps.env) !== null && _a !== void 0 ? _a : process.env;
     const signIn = (await hasSignIn(serverUrl, { ...deps, env })) ? [`the sign-in to ${serverUrl}`] : [];
     const found = findKeys(dir, env);
     const sources = (name) => [
@@ -6693,12 +6860,10 @@ function describeSources(list) {
     return list.length ? list.join(', then ') : 'nothing';
 }
 /**
- * With the auth beta on, logs what the inspect, review and resolve tools would use for reads and
- * for writes, in order, without values. Warns only when nothing gives them read access.
+ * Logs what the inspect, review and resolve tools would use for reads and for writes, in order,
+ * without values. Warns only when nothing gives them read access.
  */
 async function logAccessSources(dir, env = process.env) {
-    if (!isAuthBetaOn(env))
-        return;
     const sources = await accessSources(dir, { env }).catch(error => {
         if (!(error instanceof dist.KeychainTimeoutError))
             throw error;
@@ -6709,7 +6874,7 @@ async function logAccessSources(dir, env = process.env) {
     const { read, write } = sources;
     log$1('info', `[MCP Server] Eyes results access: read uses ${describeSources(read)}; write uses ${describeSources(write)}`);
     if (!read.length) {
-        log$1('warn', `[MCP Server] The eyes_inspect_*, eyes_review_* and eyes_resolve_* tools have no read access: set ${KEYS.read} or sign in with \`${AUTH_BETA_ENV}=1 npx @applitools/mcp auth\``);
+        log$1('warn', `[MCP Server] The eyes_inspect_*, eyes_review_* and eyes_resolve_* tools have no read access: set ${KEYS.read} or sign in with \`npx @applitools/mcp auth\``);
     }
 }
 
@@ -6721,7 +6886,10 @@ const USAGE = `Usage: npx @applitools/mcp auth [--server-url <url>] [--account-i
 Signs in with your browser. When you are signed in, offers to sign in again or log out.
 
 Options:
-  --server-url <url>   Eyes server (default: APPLITOOLS_SERVER_URL or ${DEFAULT_SERVER_URL})
+  --server-url <url>   Eyes server (default: APPLITOOLS_SERVER_URL from the project's .env
+                       or the environment, else the server of the last sign-in,
+                       else of an Applitools or Playwright config file,
+                       else ${DEFAULT_SERVER_URL})
   --account-id <team>  Team to sign in to (default: APPLITOOLS_OAUTH_ACCOUNT_ID)
   --help               Show this text
 `;
@@ -6783,7 +6951,7 @@ function messageFor(error, config, timeoutMs, retry, otherTeam) {
             case 'team_disabled':
                 return `The Applitools team you signed in to is disabled. Nothing was saved. To sign in to another team, ${otherTeam}. To enable this team, contact your Applitools admin.`;
             case 'timeout':
-                return `Sign-in timed out after ${Math.round(timeoutMs / 60000)} minutes. ${retry}`;
+                return `Sign-in timed out after ${Math.round(timeoutMs / 60000)} minutes. If the page showed an error, this server may not support sign-in yet: use API keys instead. ${retry}`;
             default:
                 return `Sign-in failed: ${(_a = error.detail) !== null && _a !== void 0 ? _a : error.reason}. ${retry}`;
         }
@@ -6799,13 +6967,12 @@ function messageFor(error, config, timeoutMs, retry, otherTeam) {
 }
 /**
  * Handles the \`auth\` command and returns the exit code.
- * Returns undefined when argv is not an auth command or the beta flag is off, so the caller
- * starts the stdio server.
+ * Returns undefined when argv is not an auth command, so the caller starts the stdio server.
  */
 async function runCli(argv, deps = {}) {
-    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l;
     const env = (_a = deps.env) !== null && _a !== void 0 ? _a : process.env;
-    if (argv[0] !== 'auth' || !isAuthBetaOn(env))
+    if (argv[0] !== 'auth')
         return undefined;
     const write = (_b = deps.write) !== null && _b !== void 0 ? _b : ((text) => void process.stdout.write(text));
     const print = (line) => write(`${line}\n`);
@@ -6813,27 +6980,31 @@ async function runCli(argv, deps = {}) {
         print(USAGE);
         return EXIT_OK;
     }
+    const cwd = (_c = deps.cwd) !== null && _c !== void 0 ? _c : process.cwd();
     let config;
     try {
-        config = resolveOAuthConfig({ ...parseArgs(argv.slice(1)), env });
+        const args = parseArgs(argv.slice(1));
+        // The .env before the environment, as in the MCP server, so both use the same sign-in.
+        const given = args.serverUrl || ((_d = loadEnvFromCwd(cwd)) === null || _d === void 0 ? void 0 : _d.parsed.APPLITOOLS_SERVER_URL);
+        const serverUrl = given ? fixEyesUrl(given) : serverWithoutLink(cwd, env);
+        config = resolveOAuthConfig({ ...args, serverUrl, env });
     }
     catch (error) {
         print(`${error.message}\n\n${USAGE}`);
         return EXIT_USAGE;
     }
-    const store = (_c = deps.store) !== null && _c !== void 0 ? _c : defaultTokenStore(env);
+    const store = (_e = deps.store) !== null && _e !== void 0 ? _e : defaultTokenStore(env);
     const session = new dist.AuthSession({ config, store, fetch: deps.fetch, now: deps.now });
-    const interactive = (_d = deps.interactive) !== null && _d !== void 0 ? _d : Boolean(process.stdin.isTTY && process.stdout.isTTY);
+    const interactive = (_f = deps.interactive) !== null && _f !== void 0 ? _f : Boolean(process.stdin.isTTY && process.stdout.isTTY);
     // Without an output stream readline leaves Ctrl-C to the process, so SIGINT still arrives.
     const terminal = interactive && !deps.readLine ? readline.createInterface({ input: process.stdin }) : undefined;
-    const readLine = (_e = deps.readLine) !== null && _e !== void 0 ? _e : (() => new Promise(resolve => terminal === null || terminal === void 0 ? void 0 : terminal.once('line', resolve)));
-    const timeoutMs = (_f = deps.timeoutMs) !== null && _f !== void 0 ? _f : dist.DEFAULT_SIGN_IN_TIMEOUT_MS;
+    const readLine = (_g = deps.readLine) !== null && _g !== void 0 ? _g : (() => new Promise(resolve => terminal === null || terminal === void 0 ? void 0 : terminal.once('line', resolve)));
+    const timeoutMs = (_h = deps.timeoutMs) !== null && _h !== void 0 ? _h : dist.DEFAULT_SIGN_IN_TIMEOUT_MS;
     try {
         const status = await session.status();
         // As the tools see it: an expired sign-in that cannot be renewed is none.
         const signedIn = isLiveSignIn(status);
         print(signedIn ? signedInText(status.email, config.serverUrl) : `Not signed in to ${config.serverUrl}.`);
-        const cwd = (_g = deps.cwd) !== null && _g !== void 0 ? _g : process.cwd();
         const notice = existingKeysNotice(findKeys(cwd, env), cwd, signedIn);
         if (notice)
             print(notice);
@@ -6844,21 +7015,14 @@ async function runCli(argv, deps = {}) {
             const choice = (await readLine()).trim().toLowerCase();
             if (choice === 'l') {
                 const result = await session.logout();
+                forgetSignInServer(config.serverUrl, env);
                 print(`Signed out of ${config.serverUrl}.${signInLeftText(result, store)}`);
                 return EXIT_OK;
             }
             if (choice !== 's')
                 return EXIT_OK;
         }
-        const flow = await dist.startSignIn({
-            config,
-            store,
-            timeoutMs,
-            fetch: deps.fetch,
-            now: deps.now,
-            pageAccess: pageAccessFor(config.serverUrl, { fetch: deps.fetch, now: deps.now }),
-        });
-        const onInterrupt = (_h = deps.onInterrupt) !== null && _h !== void 0 ? _h : (listener => {
+        const onInterrupt = (_j = deps.onInterrupt) !== null && _j !== void 0 ? _j : (listener => {
             // server.ts registers a SIGINT handler on import that exits with 0 before the flow can end.
             const others = process.listeners('SIGINT');
             process.removeAllListeners('SIGINT');
@@ -6869,20 +7033,31 @@ async function runCli(argv, deps = {}) {
                     process.on('SIGINT', other);
             };
         });
-        const stopListening = onInterrupt(() => flow.cancel());
+        const interrupted = new AbortController();
+        const stopListening = onInterrupt(() => interrupted.abort());
         try {
+            const flow = await dist.startSignIn({
+                config,
+                store,
+                timeoutMs,
+                fetch: deps.fetch,
+                now: deps.now,
+                signal: interrupted.signal,
+                pageAccess: pageAccessFor(config.serverUrl, { fetch: deps.fetch, now: deps.now }),
+            });
             print(`Sign in to Applitools at:\n${flow.authorizeUrl}\n`);
             print('Press Enter to open your browser, or Ctrl-C to cancel.');
             print("If the page doesn't load, start sign-in again.");
-            const openBrowser = (_j = deps.openBrowser) !== null && _j !== void 0 ? _j : dist.openBrowser;
+            const openBrowser = (_k = deps.openBrowser) !== null && _k !== void 0 ? _k : dist.openBrowser;
             // Not awaited: the user may open the URL by hand instead. A failed opener is ignored: the URL is printed.
             void readLine().then(() => openBrowser(flow.authorizeUrl).catch(() => undefined));
             await flow.result;
+            rememberSignInServer(config.serverUrl, env);
         }
         finally {
             stopListening();
         }
-        const location = await ((_k = store.location) === null || _k === void 0 ? void 0 : _k.call(store, config.serverUrl).catch(() => undefined));
+        const location = await ((_l = store.location) === null || _l === void 0 ? void 0 : _l.call(store, config.serverUrl).catch(() => undefined));
         if (location) {
             print(location.kind === 'keychain' ? 'Sign-in saved to your OS keychain.' : `Sign-in saved to ${location.path}.`);
         }
@@ -7340,8 +7515,8 @@ function keySources() {
 
 var name = "@applitools/mcp";
 var mcpName = "io.github.applitools/applitools";
-var mcpRegistryVersion = "1.0.25";
-var version = "0.13.0";
+var mcpRegistryVersion = "1.0.26";
+var version = "0.14.0";
 var description = "Applitools MCP server for AI coding assistants";
 var main$1 = "./dist/index.js";
 var bin = "./dist/index.js";
@@ -8611,11 +8786,65 @@ const workspaceRootSchema = zod.z
     .string()
     .optional()
     .describe("Root directory of the caller's project (optional; used to locate its .env credentials)");
+/** The call is done by then, so its answer does not wait long for the team's name. */
+const TEAM_NAME_WAIT_MS = 2000;
+/** `{batchId}` or `{batchId}/{sessionId}` given in place of a link. */
+const IDS = /^[\w~-]+(\/[\w~-]+)?$/;
+/** The link of a batch or session given by ID, on the user's server; any other value as given. */
+function linkOf(given, workspaceRoot) {
+    if (!IDS.test(given))
+        return given;
+    // APPLITOOLS_SERVER_URL may come from the project's `.env`.
+    const dir = workspaceRoot || getWorkspaceRoot() || process.cwd();
+    syncWorkspaceKeys(dir, 'batch or session ID');
+    const serverUrl = serverWithoutLink(dir);
+    let origin = serverUrl;
+    try {
+        origin = dist.normalizeServerUrl(serverUrl);
+    }
+    catch {
+        // Left as it is: the tool refuses the link and says why.
+    }
+    return `${origin}/app/test-results/${given}`;
+}
+const ASK_FOR_LINK = {
+    type: 'text',
+    text: 'An ID, or a link without accountId, works only with a sign-in. Ask the user for the full link (with ?accountId=...), or to sign in: call eyes_authenticate.',
+};
+const missesTeam = ({ isError, content }) => isError && content.some(block => block.type === 'text' && block.text.includes('Missing accountId'));
+/**
+ * Runs a call whose links name no team on the team of the sign-in, and says so in the result.
+ * Outside `createToolHandler`, which reads the call's keys before its first await.
+ */
+function onSignInTeam(call) {
+    return async (params) => {
+        const links = {};
+        let url;
+        for (const key of SCOPE_URL_KEYS) {
+            const given = params === null || params === void 0 ? void 0 : params[key];
+            if (typeof given !== 'string' || /accountId=[^&#]/.test(given))
+                continue;
+            const link = linkOf(given, params.workspaceRoot);
+            const withTeam = await withSignInTeam(link);
+            links[key] = withTeam !== null && withTeam !== void 0 ? withTeam : link;
+            url !== null && url !== void 0 ? url : (url = withTeam);
+        }
+        const result = await call({ ...params, ...links });
+        if (!url)
+            return missesTeam(result) ? { ...result, content: [...result.content, ASK_FOR_LINK] } : result;
+        const name = await Promise.race([teamNameOf(url), promises.setTimeout(TEAM_NAME_WAIT_MS, undefined, { ref: false })]);
+        const { origin, pathname } = new URL(url);
+        // Always with what to do next: the server answers a batch of another team with an empty list, not an error.
+        const text = `No accountId was given, so this call used ${name ? `${name}, ` : ''}the team of the sign-in to ${origin}. ` +
+            `If the batch is empty or not found there, ask the user for the full link or the account ID. With the account ID, the link is ${origin}${pathname}?accountId=<id>`;
+        return { ...result, content: [...result.content, { type: 'text', text }] };
+    };
+}
 function instrumentedRegistrar(server) {
     const registerTool = (name, config, handler) => {
         const inputSchema = { workspaceRoot: workspaceRootSchema, ...config.inputSchema };
         const wrapped = createToolHandler({ name, input: zod.z.object(inputSchema) }, async (params) => handler(params).then(result => result));
-        return server.registerTool(name, { ...config, inputSchema }, wrapped);
+        return server.registerTool(name, { ...config, inputSchema }, onSignInTeam(wrapped));
     };
     return { registerTool };
 }
@@ -8624,7 +8853,7 @@ const defaultResolverDeps = {
     verify: verifyApiKeyWithServer,
 };
 const READ_KEY = 'read';
-// The backend compares accountIds as exact strings, and older accounts pad with `~~`, newer ones with `__`.
+// The backend compares accountIds as exact strings, and older accounts end with `~~`, newer ones with `__`.
 const BODY_LENGTH = 22;
 const PADDINGS = ['~~', '__'];
 // One quick retry: a failed heal only sends the id unchanged, and the next call probes again.
@@ -9449,7 +9678,7 @@ async function runHistory(url, stepIndex, nodeIds, count, keys, deps = defaultRu
 // two different tool calls investigating the same entity need to land on the same completion
 // record regardless of how each one happened to phrase the URL.
 // Scope ids use the *raw* parsed accountId, never the network-verified one (identity keys must
-// not depend on network state); the trailing padding (`~~` on older teams, `__` on newer ones) is
+// not depend on network state); the ending (`~~` on older teams, `__` on newer ones) is
 // stripped so a clipped root URL and a canonical tool-built child URL still converge on the same
 // scope id, offline. `_` is also a base64url character, so it is stripped only from a full-length id.
 const normalize = (id) => { var _a, _b; return (_b = (_a = /^([A-Za-z0-9+/_-]{22})[~_=]{1,2}$/.exec(id)) === null || _a === void 0 ? void 0 : _a[1]) !== null && _b !== void 0 ? _b : id.replace(/~+$/, ''); };
@@ -9544,6 +9773,12 @@ class ChatSignIn {
     lastConfig() {
         return this.config;
     }
+    /** After a log out from that server: the next sign-in may be another user's, who may not be in this team. */
+    forgetTeam(serverUrl) {
+        var _a;
+        if (((_a = this.config) === null || _a === void 0 ? void 0 : _a.serverUrl) === serverUrl)
+            this.config = resolveOAuthConfig({ serverUrl, env: this.deps.env });
+    }
     /** Like `takeEnded`, for a flow on that server that ended without a sign-in; leaves any other outcome. */
     takeFailed(serverUrl) {
         const ended = this.ended;
@@ -9567,7 +9802,8 @@ class ChatSignIn {
                 return this.starting.flow;
             await this.starting.flow.catch(() => undefined);
         }
-        const starting = { config, flow: this.open(config) };
+        const controller = new AbortController();
+        const starting = { config, flow: this.open(config, controller), cancel: () => controller.abort() };
         this.starting = starting;
         try {
             return await starting.flow;
@@ -9577,7 +9813,7 @@ class ChatSignIn {
                 this.starting = undefined;
         }
     }
-    async open(config) {
+    async open(config, controller) {
         var _a, _b, _c;
         if (((_a = this.flow) === null || _a === void 0 ? void 0 : _a.outcome) === 'pending')
             Object.assign(this.flow, { outcome: 'cancelled', cancelSource: 'tool' }).cancel();
@@ -9589,13 +9825,14 @@ class ChatSignIn {
             store,
             timeoutMs,
             fetch: this.deps.fetch,
+            signal: controller.signal,
             pageAccess: pageAccessFor(config.serverUrl, { fetch: this.deps.fetch }),
         });
         const flow = {
             serverUrl: config.serverUrl,
             authorizeUrl: signIn.authorizeUrl,
             outcome: 'pending',
-            cancel: () => signIn.cancel(),
+            cancel: () => controller.abort(),
             settled: Promise.resolve(),
         };
         this.flow = flow;
@@ -9610,6 +9847,7 @@ class ChatSignIn {
                 this.ended = publicFlow(flow);
         };
         flow.settled = signIn.result.then(async () => {
+            rememberSignInServer(config.serverUrl, this.deps.env);
             forgetTeamRoles(config.serverUrl);
             const status = await new dist.AuthSession({ config, store }).status().catch(() => undefined);
             end({ outcome: 'completed', email: (status === null || status === void 0 ? void 0 : status.signedIn) ? status.email : undefined });
@@ -9641,11 +9879,20 @@ class ChatSignIn {
         }
     }
     /**
-     * Cancels a waiting flow and waits for it to end. `cancelled`: nothing was stored, and the caller
-     * reports it. `completed`: its tokens were stored before the cancel took effect. Undefined when
-     * none is waiting.
+     * Cancels a flow that waits for the browser or is still starting, and waits for it to end.
+     * `cancelled`: nothing was stored, and the caller reports it. `completed`: its tokens were stored
+     * before the cancel took effect. Undefined when no flow runs.
      */
     async cancel() {
+        const { starting } = this;
+        if (starting) {
+            starting.cancel();
+            const started = await starting.flow.then(() => true, () => false);
+            if (!started) {
+                this.autoStartBlocked = true;
+                return 'cancelled';
+            }
+        }
         const flow = this.flow;
         if ((flow === null || flow === void 0 ? void 0 : flow.outcome) !== 'pending')
             return undefined;
@@ -9660,13 +9907,13 @@ class ChatSignIn {
     /**
      * The flow for a tool call that has nothing to authenticate with, in an interactive session: the
      * running one, or a new one for the server and team of the call's URL; the server chooses the team
-     * when neither the URL nor the environment names one. Undefined when the auth beta is off, the
-     * session may be headless, or a flow of this process ended without a sign-in.
+     * when neither the URL nor the environment names one. Undefined when the session
+     * may be headless or a flow of this process ended without a sign-in.
      */
     async forFirstUse(url, interactive) {
         var _a;
         const env = (_a = this.deps.env) !== null && _a !== void 0 ? _a : process.env;
-        if (!isAuthBetaOn(env) || !interactive)
+        if (!interactive)
             return this.pending();
         const running = this.pending();
         if (running || this.autoStartBlocked)
@@ -9751,14 +9998,11 @@ function notSignedIn(body) {
 }
 /**
  * For a tool call that has neither a sign-in nor a read key: in an interactive session, ends the
- * call with a sign-in link instead of the key setup text. Returns when there is no flow to show, and
- * for a URL without accountId: the tools cannot read it with any credential, so a sign-in would not help.
+ * call with a sign-in link instead of the key setup text. Returns when there is no flow to show.
  * When a sign-in to the URL's server ended without tokens and nobody reported it, ends the call with why,
  * also in a session that is not interactive.
  */
 async function offerSignIn(url, signIn = chatSignIn) {
-    if (!new URL(url).searchParams.get('accountId'))
-        return;
     const interactive = isInteractiveSession(process.env, getClientInfo(), getClientCapabilities());
     const flow = await signIn.forFirstUse(url, interactive);
     if (!flow) {
@@ -9810,14 +10054,10 @@ function resolveApiKey(spec, urlForAccountHint, apiKey) {
     if (apiKey)
         return apiKey;
     const accountIdMatch = urlForAccountHint.match(/accountId=([^&]+)/);
-    const authBeta = isAuthBetaOn();
     const server = new URL(urlForAccountHint).origin;
-    // The link names the URL's own server only with the auth beta; without it the text is unchanged.
-    const apiKeysUrl = `${authBeta ? server : 'https://eyes.applitools.com'}/app/admin/api-keys${accountIdMatch ? `?accountId=${accountIdMatch[1]}` : ''}`;
-    const signIn = 
-    // A URL without accountId starts no sign-in (`offerSignIn`), so the text offers none.
-    spec.signIn && authBeta && accountIdMatch
-        ? `Or sign in instead of setting a key: call the eyes_authenticate tool with teamUrl set to this URL, or run \`${AUTH_BETA_ENV}=1 npx @applitools/mcp auth --server-url ${server}\`.\n\n`
+    const apiKeysUrl = `${server}/app/admin/api-keys${accountIdMatch ? `?accountId=${accountIdMatch[1]}` : ''}`;
+    const signIn = spec.signIn
+        ? `Or sign in instead of setting a key: call the eyes_authenticate tool with teamUrl set to this URL, or run \`npx @applitools/mcp auth --server-url ${server}\`.\n\n`
         : '';
     throw new Error(`Error: ${spec.envVar} is not set.\n\n` +
         `How to get your ${spec.howToLabel}:\n` +
@@ -9859,12 +10099,18 @@ function callKeys() {
 /**
  * Whether a review of this URL can write: a write key, or else a stored sign-in for its server that the
  * call would use (`toolAccess`: not on a team the user is not in, with a read key). It decides the review
- * tools' default `mode`. A sign-in that fails here fails the call itself, in either mode.
+ * tools' default `mode`. With a read key, a keychain that does not answer is no sign-in. A sign-in that
+ * fails here fails the call itself, in either mode.
  */
 async function canWrite(url, { readKey, writeKey }) {
     if (writeKey)
         return true;
-    if (!url || !(await hasSignIn(url)))
+    const signedIn = await hasSignIn(url).catch(error => {
+        if (readKey)
+            return false;
+        throw error;
+    });
+    if (!url || !signedIn)
         return false;
     const access = await toolAccess(url, { readKey }).catch(error => {
         if (error instanceof SignInEndedError)
@@ -9923,8 +10169,8 @@ class RecordingKeyProvider extends StaticApiKeyProvider {
     }
 }
 /**
- * Builds a tool call's `ApiKeyProvider`. The stored sign-in for the URL's server and team (auth beta
- * only) wins; the configured keys are used when there is none, for the whole call on a team the user
+ * Builds a tool call's `ApiKeyProvider`. The stored sign-in for the URL's server and team
+ * wins; the configured keys are used when there is none, for the whole call on a team the user
  * is not in, for writes on a team the sign-in can only view (`toolAccess`), or for the rest of a call
  * whose first session or batch fetch the token has no access to. With neither, an interactive session
  * gets a sign-in link (`offerSignIn`), anything else the key's setup instructions. `write: false` never
@@ -10048,8 +10294,12 @@ function composedDomDiff(result) {
     }
     return { block: { status: 'ready', diff: result.diff }, record: { rect: undefined } };
 }
-const SESSION_URL_DESC = 'Eyes session URL: https://eyes.applitools.com/app/test-results/{batchId}/{sessionId}[/steps/{N}]?accountId=... (the /steps/N suffix is ignored if present)';
-const BATCH_URL_DESC = 'Eyes batch URL: https://eyes.applitools.com/app/test-results/{batchId}/?accountId=... (a trailing /{sessionId}[/steps/{N}] is fine too and is ignored — pass a session/step URL here as-is, no need to strip it down)';
+/** The sign-in fills in the server and team of an ID (`onSignInTeam`, `../registrar.ts`). */
+const idForm = (ids) => `. When signed in and the user gives no link, pass ${ids} alone; do not build a link or ask for one`;
+const SESSION_URL_DESC = 'Eyes session URL: https://eyes.applitools.com/app/test-results/{batchId}/{sessionId}[/steps/{N}]?accountId=... (the /steps/N suffix is ignored if present)' +
+    idForm('{batchId}/{sessionId}');
+const BATCH_URL_DESC = 'Eyes batch URL: https://eyes.applitools.com/app/test-results/{batchId}/?accountId=... (a trailing /{sessionId}[/steps/{N}] is fine too and is ignored — pass a session/step URL here as-is, no need to strip it down)' +
+    idForm('{batchId}');
 const STEP_INDEX_DESC = 'Zero-based index of the step, as returned by eyes_inspect_steps';
 const RECT_DESC = 'Optional crop/filter rectangle in pixels. Use image sizes from eyes_inspect_steps to construct it (e.g. top quarter of a 1020×600 image = {left:0,top:0,width:1020,height:150}).';
 const DOM_SEARCH_CHEAT_SHEET = `Full predicate grammar and examples: read the "eyes-inspect://dom-search-grammar" resource. Condensed cheat-sheet below for clients that don't fetch resources.
@@ -10984,7 +11234,8 @@ async function resetBaselines(url, keys, deps = defaultCommandsDeps) {
 // trailing sessionId is NOT ignored: its presence is what switches the scope from the whole batch
 // down to just that one session (`parseApplitoolsUrl` reports it whenever present) — a `/steps/{N}`
 // suffix past that is genuinely ignored, since reset has no step-level granularity at all.
-const RESET_BATCH_URL_DESC = 'Eyes batch URL: https://eyes.applitools.com/app/test-results/{batchId}/?accountId=... with no trailing /{sessionId} segment — unlike elsewhere in this API, adding one is not a harmless no-op here; it would switch the scope down to just that one session (use the session-URL form above for that case instead)';
+const RESET_BATCH_URL_DESC = 'Eyes batch URL: https://eyes.applitools.com/app/test-results/{batchId}/?accountId=... with no trailing /{sessionId} segment — unlike elsewhere in this API, adding one is not a harmless no-op here; it would switch the scope down to just that one session (use the session-URL form above for that case instead)' +
+    idForm('{batchId}');
 // The eyes-resolve tools: one static, independently-validated `registerTool` per mutation, each
 // handler calling `commands.ts`'s functions directly with no extra per-tool wrapper in between.
 // `checkpoint` and `regions` take an enum (`action`/`target`) for the one axis their two former
@@ -11141,34 +11392,6 @@ function registerEyesResolveTools(server, deps = defaultCommandsDeps) {
             return textResult(JSON.stringify(result, null, 2));
         });
     });
-}
-
-/**
- * Build the canonical Eyes dashboard URL for a single test session.
- *
- * Output shape: `{serverUrl}/app/test-results/{batchId}/{sessionId}[?accountId={accountId}]`
- *
- * Nothing is appended after the accountId: any `~~` in the final URL is base64
- * padding inside the accountId value, which arrives complete from the server.
- *
- * `accountId` is optional because not every caller has one to hand (the
- * batch-results-API flow authenticates by API key alone); pass it whenever
- * the URL was itself derived from a parsed accountId, so review round-trips
- * stay tied to the account they came from.
- */
-function buildSessionUrl$1(serverUrl, batchId, sessionId, accountId) {
-    const accountIdQuery = accountId ? `?accountId=${accountId}` : '';
-    return `${serverUrl}/app/test-results/${batchId}/${sessionId}${accountIdQuery}`;
-}
-/**
- * Build the canonical Eyes dashboard URL for a whole batch.
- *
- * Output shape: `{serverUrl}/app/test-results/{batchId}[/?accountId={accountId}]`
- */
-function buildBatchUrl$1(serverUrl, batchId, accountId) {
-    return accountId
-        ? `${serverUrl}/app/test-results/${batchId}/?accountId=${accountId}`
-        : `${serverUrl}/app/test-results/${batchId}`;
 }
 
 /**
@@ -11830,13 +12053,11 @@ const RootScopeShape = zod.z
     .enum(SCOPE_TYPES)
     .optional()
     .describe("The scope this review was started at; bounds how far `next` escalates. Omit it only on a review's first call — it then defaults to that call's own scope (for eyes_review_diff_report, to its step). On every later call pass through the value the previous call's `next` gave, unchanged: a call that omits it while a wider review is still in progress is sent back unexecuted with the call to repeat (findings always roll up to the parent level regardless).");
-// With the auth beta a sign-in can write too; without it the text is the one of before the sign-in.
-const WRITE_ACCESS = isAuthBetaOn() ? 'write access' : 'a write key';
 const ModeShape = zod.z
     .enum(MODES)
     .optional()
     .describe('What this investigation is for. Leave it unspecified for a plain "review"/"check"/"look at" request: the server ' +
-    `then uses "resolve" when ${WRITE_ACCESS} is configured and "inspect" when it is not. "inspect" only reads and ` +
+    'then uses "resolve" when write access is configured and "inspect" when it is not. "inspect" only reads and ' +
     'reports, with no mutation at all. "resolve" additionally acts on what it finds: ' +
     "each diff's dynamic content is masked with a match region as it is reported, and each step is deterministically " +
     'accepted/rejected/left-unresolved from its own findings. These are pending, undoable decisions, not a commit — ' +
@@ -12910,6 +13131,7 @@ async function fetchReviewableSessions(batchUrl, keys) {
     return {
         sessions: filterSessions(notRunning, 'mismatching').map(toEntry),
         runningSessions: running.map(toEntry),
+        isEmpty: simplified.length === 0 || undefined,
     };
 }
 /**
@@ -12951,6 +13173,10 @@ async function reviewableSessionsSnapshot(batchUrl, keys, deps, forceRefresh) {
             return cached;
     }
     const fresh = await fetchReviewableSessions(batchUrl, keys);
+    // The server answers a batch of another team with an empty list. Sessions seen before stay in the review.
+    if (fresh.isEmpty && !getDiscoveredChildren(scopeId, deps)) {
+        throw new Error('This batch has no sessions in this team, so nothing was reviewed. Do not report it as clean: check the batch and its team with the user.');
+    }
     recordDiscoveredChildren(scopeId, fresh, deps);
     return fresh;
 }
@@ -13487,6 +13713,16 @@ async function promoteAndRecordMode(params) {
 // right now, and `after` genuinely covers the finding's own area. When `sameAs` is given, a
 // cheaper branch applies instead — see `verifySameAsEligibility`.
 // ---------------------------------------------------------------------------
+/** A reference without `accountId`, or given by ID, with the server and team of the call, whose scenario it shares. */
+function inTeamOf(sessionUrl, reference) {
+    const own = new URL(sessionUrl);
+    const url = new URL(reference.includes('://') ? reference : `/app/test-results/${reference}`, own);
+    const accountId = own.searchParams.get('accountId');
+    if (!accountId || url.origin !== own.origin || url.searchParams.get('accountId'))
+        return reference;
+    url.searchParams.set('accountId', accountId);
+    return url.href;
+}
 /**
  * Verifies a `sameAs` reference is eligible to fast-track against: not a self-reference,
  * resolves to an existing `eyes_review_diff_report` completion, and is within the same
@@ -13496,8 +13732,9 @@ async function promoteAndRecordMode(params) {
  * per-occurrence diligence doesn't shrink with chain depth).
  */
 async function verifySameAsEligibility(sessionUrl, stepIndex, areaRect, sameAs, currentSessionName, keys, deps) {
+    const refUrl = inTeamOf(sessionUrl, sameAs.sessionUrl);
     const ownScopeId = diffScopeId(sessionUrl, stepIndex, areaRect);
-    const refScopeId = diffScopeId(sameAs.sessionUrl, sameAs.stepIndex, sameAs.areaRect);
+    const refScopeId = diffScopeId(refUrl, sameAs.stepIndex, sameAs.areaRect);
     if (refScopeId === ownScopeId) {
         throw new Error('sameAs must reference a different, already-recorded changed area — it names this exact session, step, and areaRect.');
     }
@@ -13506,9 +13743,8 @@ async function verifySameAsEligibility(sessionUrl, stepIndex, areaRect, sameAs, 
             `but no eyes_review_diff_report has been recorded for it yet. Fully verify that occurrence first ` +
             `(or drop sameAs and verify this one directly with eyes_inspect_image_diff and both baseline/checkpoint images).`);
     }
-    const refSessionName = sameAs.sessionUrl === sessionUrl ? currentSessionName : (await fetchSteps(sameAs.sessionUrl, keys)).sessionName;
-    if (scenarioScopeIdForSession(sessionUrl, currentSessionName) !==
-        scenarioScopeIdForSession(sameAs.sessionUrl, refSessionName)) {
+    const refSessionName = refUrl === sessionUrl ? currentSessionName : (await fetchSteps(refUrl, keys)).sessionName;
+    if (scenarioScopeIdForSession(sessionUrl, currentSessionName) !== scenarioScopeIdForSession(refUrl, refSessionName)) {
         throw new Error(`sameAs names a changed area from a different scenario ("${refSessionName}" vs. this session's "${currentSessionName}") ` +
             `— only occurrences within the same scenario can be fast-tracked against each other.`);
     }
@@ -14754,13 +14990,14 @@ function registerReviewTools(server, deps = defaultPhaseTrackerDeps) {
 }
 
 const EYES_AUTHENTICATE_TOOL = 'eyes_authenticate';
-const DESCRIPTION = `Signs the user in to Applitools with their browser (preview), shows who is signed in, or logs out. The eyes_inspect_*, eyes_review_* and eyes_resolve_* tools use the sign-in before API keys.
+const DESCRIPTION = `Signs the user in to Applitools with their browser, shows who is signed in, or logs out. The eyes_inspect_*, eyes_review_* and eyes_resolve_* tools use the sign-in before API keys.
 Without action it reports the sign-in, or starts one and returns a link: write the link in your reply and end your turn, as the user cannot see the tool result. The sign-in completes in the background; when the user writes again, call the tool that needed it. Pass teamUrl, a link to the user's Eyes test results, to sign in to its server and team; while signed in to that server, a teamUrl only reports the sign-in, so pass action "sign_in_again" with it to change the team. Without it the sign-in uses the team of this session's last sign-in or APPLITOOLS_OAUTH_ACCOUNT_ID; with neither, the server chooses the team.
 Never ask the user to paste an API key, a token or a password into the chat.`;
 const AFTER_SIGN_IN = 'When the user writes again, call the tool that needed the sign-in, or eyes_authenticate to see who is signed in.';
 /** While an older sign-in is stored, the tools use it and never report how the new one ended. */
 const AFTER_SIGN_IN_AGAIN = 'When the user writes again, first call eyes_authenticate without action and teamUrl to see how the sign-in ended, then the tool that needed it.';
 const ACTIONS = ['wait', 'sign_in_again', 'logout', 'cancel'];
+const CANCELLED = 'Sign-in cancelled. Nothing was saved.';
 function text(value) {
     return { content: [{ type: 'text', text: value }] };
 }
@@ -14793,7 +15030,7 @@ function registerAuthenticateTool(server, deps = {}) {
         const env = (_a = deps.env) !== null && _a !== void 0 ? _a : process.env;
         const store = (_b = deps.store) !== null && _b !== void 0 ? _b : defaultTokenStore(env);
         const signIn = (_c = deps.signIn) !== null && _c !== void 0 ? _c : chatSignIn;
-        const dir = workspaceRoot || process.cwd();
+        const dir = workspaceRoot || getWorkspaceRoot() || process.cwd();
         const waited = action === 'wait';
         // A wait is for the running flow, whatever its server and team.
         const teamUrl = waited ? undefined : givenUrl;
@@ -14801,7 +15038,9 @@ function registerAuthenticateTool(server, deps = {}) {
             await signIn.waitForEnd((_d = deps.waitMs) !== null && _d !== void 0 ? _d : WAIT_MS);
         const auth_action = waited ? 'wait' : 'status';
         const last = signIn.lastConfig();
-        const config = teamUrl ? configFor(teamUrl, env) : (last !== null && last !== void 0 ? last : resolveOAuthConfig({ env }));
+        const config = teamUrl
+            ? configFor(teamUrl, env)
+            : (last !== null && last !== void 0 ? last : resolveOAuthConfig({ serverUrl: serverWithoutLink(dir, env), env }));
         const session = new dist.AuthSession({ config, store });
         const afterSignIn = async (serverUrl) => {
             const status = new dist.AuthSession({ config: resolveOAuthConfig({ serverUrl, env }), store }).status();
@@ -14809,7 +15048,13 @@ function registerAuthenticateTool(server, deps = {}) {
             return stored && isLiveSignIn(stored) ? AFTER_SIGN_IN_AGAIN : AFTER_SIGN_IN;
         };
         const start = async (auth_action, target = config) => {
-            const flow = await signIn.start(target);
+            const flow = await signIn.start(target).catch(error => {
+                if (!(error instanceof dist.SignInError) || error.reason !== 'cancelled')
+                    throw error;
+                return undefined;
+            });
+            if (!flow)
+                return reply({ auth_action, auth_outcome: 'cancelled', cancel_source: 'tool' }, CANCELLED);
             const notice = auth_action === 'sign_in' ? existingKeysNotice(findKeys(dir, env), dir) : undefined;
             return reply({ auth_action, auth_outcome: 'pending' }, linkText(flow, await afterSignIn(flow.serverUrl), notice));
         };
@@ -14832,14 +15077,16 @@ function registerAuthenticateTool(server, deps = {}) {
                     await recordSignIn(store, (last !== null && last !== void 0 ? last : config).serverUrl);
                     return reply({ auth_action: 'cancel', auth_outcome: 'completed' }, 'The sign-in completed before it could be cancelled, so it is saved. To sign out on this computer, call eyes_authenticate with action "logout".');
                 }
-                return reply({ auth_action: 'cancel', auth_outcome: 'cancelled', cancel_source: 'tool' }, 'Sign-in cancelled. Nothing was saved.');
+                return reply({ auth_action: 'cancel', auth_outcome: 'cancelled', cancel_source: 'tool' }, CANCELLED);
             }
             case 'logout': {
                 await signIn.cancel();
                 // A flow that ended before the logout no longer says who is signed in.
                 signIn.takeEnded();
                 const result = await session.logout();
+                forgetSignInServer(config.serverUrl, env);
                 forgetTeamRoles(config.serverUrl);
+                signIn.forgetTeam(config.serverUrl);
                 return reply({ auth_action: 'logout', auth_outcome: 'completed' }, (result.removed
                     ? `Signed out of ${config.serverUrl} on this computer. The tools use APPLITOOLS_READ_KEY and APPLITOOLS_WRITE_KEY where they are set.`
                     : `Not signed in to ${config.serverUrl}.`) + signInLeftText(result, store));
@@ -14898,7 +15145,8 @@ function configFor(teamUrl, env) {
 /** The settings for the team of the stored sign-in to the config's server; the config itself when none is stored. */
 async function storedTeamConfig(config, store, env) {
     var _a;
-    const accountId = (_a = (await store.get(config.serverUrl))) === null || _a === void 0 ? void 0 : _a.accountId;
+    const tokens = await store.get(config.serverUrl);
+    const accountId = (_a = tokens === null || tokens === void 0 ? void 0 : tokens.signInTeam) !== null && _a !== void 0 ? _a : tokens === null || tokens === void 0 ? void 0 : tokens.accountId;
     return accountId ? resolveOAuthConfig({ serverUrl: config.serverUrl, accountId, env }) : config;
 }
 
@@ -14929,10 +15177,9 @@ function filteredRegistrar(inner, skipped) {
 }
 /**
  * Registers the server's tool set for the mode chosen at process start: the native tools plus the
- * three tool families, minus whatever `skippedToolNames` hides in this mode, plus `eyes_authenticate`
- * with the auth beta (`AUTH_BETA_ENV`).
+ * three tool families and `eyes_authenticate`, minus whatever `skippedToolNames` hides in this mode.
  */
-function registerAllTools(server, experimental, authBeta = false) {
+function registerAllTools(server, experimental) {
     const skipped = skippedToolNames(experimental);
     Object.values(ALL_TOOLS).forEach(tool => {
         if (skipped.has(tool.name))
@@ -14949,15 +15196,13 @@ function registerAllTools(server, experimental, authBeta = false) {
     registerEyesInspectDataTools(registrar);
     registerEyesResolveTools(registrar);
     registerReviewTools(registrar);
-    if (authBeta)
-        registerAuthenticateTool(registrar);
+    registerAuthenticateTool(registrar);
     registerEyesInspectResources(server);
 }
 /** Derived from the same name sources as registration, so the startup log can't drift. */
-function registeredToolNames(experimental, authBeta = false) {
+function registeredToolNames(experimental) {
     const skipped = skippedToolNames(experimental);
-    const auth = authBeta ? [EYES_AUTHENTICATE_TOOL] : [];
-    return [...Object.values(TOOL_NAMES), ...FAMILY_TOOL_NAMES, ...auth].filter(name => !skipped.has(name));
+    return [...Object.values(TOOL_NAMES), ...FAMILY_TOOL_NAMES, EYES_AUTHENTICATE_TOOL].filter(name => !skipped.has(name));
 }
 
 /**
@@ -14968,9 +15213,7 @@ function registeredToolNames(experimental, authBeta = false) {
 async function checkSignInAtStartup(deps = {}) {
     var _a, _b;
     const env = (_a = deps.env) !== null && _a !== void 0 ? _a : process.env;
-    if (!isAuthBetaOn(env))
-        return 'none';
-    const serverUrl = dist.normalizeServerUrl(env.APPLITOOLS_SERVER_URL || DEFAULT_SERVER_URL);
+    const serverUrl = dist.normalizeServerUrl(envServerUrl(env));
     const session = new dist.AuthSession({
         config: resolveOAuthConfig({ serverUrl, env }),
         store: (_b = deps.store) !== null && _b !== void 0 ? _b : defaultTokenStore(env),
@@ -14979,7 +15222,7 @@ async function checkSignInAtStartup(deps = {}) {
     });
     const result = await verify(session, deps);
     if (result === 'expired') {
-        log$1('warn', `[MCP Server] The sign-in to ${serverUrl} expired and was removed. Sign in again with \`${AUTH_BETA_ENV}=1 npx @applitools/mcp auth --server-url ${serverUrl}\``);
+        log$1('warn', `[MCP Server] The sign-in to ${serverUrl} expired and was removed. Sign in again with \`npx @applitools/mcp auth --server-url ${serverUrl}\``);
     }
     else if (result !== 'none') {
         log$1('info', `[MCP Server] Startup check of the sign-in to ${serverUrl}: ${result}`);
@@ -15008,9 +15251,7 @@ async function verify(session, deps) {
 async function startServer() {
     syncWorkspaceKeys(process.cwd(), 'server startup');
     const experimental = parseExperimental(process.env);
-    const authBeta = isAuthBetaOn(process.env);
-    if (authBeta)
-        setTelemetrySignIn(telemetryToken);
+    setTelemetrySignIn(telemetryToken);
     const server = new mcp_js.McpServer({
         name: 'applitools-mcp',
         version: packageJson.version,
@@ -15073,8 +15314,12 @@ async function startServer() {
                 .then(({ roots }) => {
                 const root = roots.find(r => r.uri.startsWith('file://'));
                 const dir = root ? node_url.fileURLToPath(root.uri) : process.cwd();
-                if (root)
+                if (root) {
+                    // Tool calls without a workspaceRoot use this folder; one that a call already gave stays.
+                    if (!getWorkspaceRoot())
+                        setWorkspaceRoot(dir);
                     syncWorkspaceKeys(dir, 'client roots');
+                }
                 return logAccess(dir);
             })
                 .catch(error => {
@@ -15086,7 +15331,7 @@ async function startServer() {
             void logAccess(process.cwd());
         }
     };
-    registerAllTools(server, experimental, authBeta);
+    registerAllTools(server, experimental);
     server.registerResource('documentation', RESOURCE_URIS.DOCUMENTATION_README, {
         title: RESOURCE_METADATA.DOCUMENTATION_README.title,
         description: RESOURCE_METADATA.DOCUMENTATION_README.description,
@@ -15109,12 +15354,11 @@ async function startServer() {
     const transport = new stdio_js.StdioServerTransport();
     await server.connect(transport);
     // The transport does not tell when the client closes stdin, and a sign-in waiting for the browser would keep the process alive.
-    if (authBeta)
-        process.stdin.once('end', () => void chatSignIn.cancel());
+    process.stdin.once('end', () => void chatSignIn.cancel());
     log$1('info', '[MCP Server] Applitools MCP Server started successfully (Stdio Mode)');
     log$1('info', `[MCP Server] Experimental tools ${experimental ? 'enabled' : 'disabled'}`);
     log$1('info', `[MCP Server] TLS certificate verification ${tlsVerificationFromEnv().rejectUnauthorized ? 'enabled' : 'disabled'}`);
-    log$1('info', `[MCP Server] Available tools: ${registeredToolNames(experimental, authBeta).join(', ')}`);
+    log$1('info', `[MCP Server] Available tools: ${registeredToolNames(experimental).join(', ')}`);
     log$1('info', `[MCP Server] Available resources: documentation (${RESOURCE_URIS.DOCUMENTATION_README})`);
 }
 process.on('SIGINT', () => {

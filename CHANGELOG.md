@@ -5,6 +5,20 @@ All notable changes to the Applitools Eyes MCP will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.13.0...js/mcp@0.14.0) (2026-12-31)
+
+
+### Features
+
+* add expires_at to the sign-in link | AD-19388 ([#4793](https://github.com/Applitools-Dev/sdk/issues/4793)) ([2f4137d](https://github.com/Applitools-Dev/sdk/commit/2f4137df8366dd7e5aedc939d5a5750891fe727b))
+* read a link without accountId in the team of the sign-in | AD-18476 ([#4803](https://github.com/Applitools-Dev/sdk/issues/4803)) ([89e2f7b](https://github.com/Applitools-Dev/sdk/commit/89e2f7b56bb073a92f41b08d4162bf1bd33336d0))
+* sign in with the browser, without a beta flag | AD-14727 ([#4801](https://github.com/Applitools-Dev/sdk/issues/4801)) ([572c587](https://github.com/Applitools-Dev/sdk/commit/572c5874ca1d72f7bac5226324b42ee2d87142f1))
+
+
+### Bug Fixes
+
+* use APPLITOOLS_SERVER_URL from the project .env for sign-in | AD-14727 ([#4796](https://github.com/Applitools-Dev/sdk/issues/4796)) ([4ff2100](https://github.com/Applitools-Dev/sdk/commit/4ff2100c3d802f7b5eb93c90822875189a38fcfb))
+
 ## [0.13.0](https://github.com/Applitools-Dev/sdk/compare/js/mcp@0.12.0...js/mcp@0.13.0) (2026-12-29)
 
 

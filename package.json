@@ -1,8 +1,8 @@
 {
   "name": "@applitools/mcp",
   "mcpName": "io.github.applitools/applitools",
-  "mcpRegistryVersion": "1.0.25",
-  "version": "0.13.0",
+  "mcpRegistryVersion": "1.0.26",
+  "version": "0.14.0",
   "description": "Applitools MCP server for AI coding assistants",
   "main": "./dist/index.js",
   "bin": "./dist/index.js",

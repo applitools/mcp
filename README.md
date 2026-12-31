@@ -32,7 +32,7 @@ All without requiring manual, error-prone steps, or leaving your IDE.
   * Use the latest versions of Playwright, Node.js, and our Playwright JavaScript Fixtures SDK
   * Requires access to your project's source code (for the setup and checkpoint tools)
 * The Inspection, Resolution, and Review tools (`eyes_inspect_*, eyes_resolve_*, eyes_review_*`) work with any Eyes test results, regardless of which SDK or language produced them, as they operate on already-captured batch, session, and DOM data
-  * These tools require additional separate read and write API keys
+  * These tools require you to sign in with your browser or set separate read and write API keys
 
 ## Installation
 Recommended: VS Code Extension or Cursor MCP Install
@@ -149,12 +149,62 @@ Follow the MCP install [guide](https://modelcontextprotocol.io/docs/develop/conn
 </details>
 
 ## Authentication
+The Inspection, Review, and Resolution tools (`eyes_inspect_*, eyes_review_*, eyes_resolve_*`) can authenticate in two ways:
+
+* Sign in with your browser (recommended): sign in once with your Applitools account. No read or write keys to create, copy, or store.
+* Read and write API keys: for CI, headless runs, or as a fallback for teams your sign-in can't access.
+
+`APPLITOOLS_API_KEY` is still used to run your Eyes tests and by the setup tools (`eyes_verify_api_key, eyes_setup_project, eyes_setup_ufg, eyes_add_checkpoints_to_test`).
+
+### Sign in with your browser
+
+#### From your AI assistant
+1. Ask your assistant to "Sign in to Applitools". It calls `eyes_authenticate` and shows you a sign-in link.
+2. Open the link in a browser on the same computer that runs the MCP server. The link works for 10 minutes.
+3. Sign in to Applitools as usual, then click **Allow** to give Applitools MCP access.
+4. Tell your assistant you're done. It confirms who you're signed in as.
+
+You don't have to sign in ahead of time. If you ask for an inspection, review, or resolution with no sign-in and no `APPLITOOLS_READ_KEY` set, your assistant returns a sign-in link instead. Once you've signed in, ask again. There's no need to restart the MCP server.
+
+To sign in to a specific Eyes server and team, such as a private cloud, give your assistant a link to your test results on that server and ask it to sign in, or set `APPLITOOLS_SERVER_URL`.
+
+#### From the terminal
+```
+npx @applitools/mcp auth
+```
+
+The command prints a sign-in link. Press Enter to open it in your browser, or open it yourself. If you're already signed in, it offers to sign in again, log out, or quit.
+
+If your company uses a private or dedicated Applitools cloud, set `APPLITOOLS_SERVER_URL` or pass your Eyes server URL:
+
+```
+npx @applitools/mcp auth --server-url https://<youreyes>.applitools.com
+```
+
+Each Eyes server needs its own sign-in.
+
+#### Teams and permissions
+* One sign-in covers every team you belong to. The tools use the team in the Eyes URL you give them (its `accountId`). If the URL has no `accountId`, or you give only a batch ID, they use the default team of your sign-in. A batch ID is looked up on the server in `APPLITOOLS_SERVER_URL`, else on the server you last signed in to, else on `serverUrl` in your Applitools or Playwright config file.
+* What you can do follows your role on each team. On a team where you're a viewer, a review runs in inspect mode, and the Resolution tools stop before changing anything, unless `APPLITOOLS_WRITE_KEY` is set. Then changes are made with that key.
+
+#### How your sign-in is kept
+* Your sign-in is stored in your operating system's credential store (Keychain on macOS, Credential Manager on Windows, Secret Service on Linux). Where that store can't be used, it is kept in a file under `~/.applitools/mcp` in your home folder.
+* The MCP server renews your sign-in in the background, so you rarely need to sign in again.
+* Tokens are never shown in the chat or logs, and are sent only over `https` to `applitools.com` and its subdomains.
+
+#### Sign out or switch accounts
+* Ask your assistant to "Log out of Applitools", or run `npx @applitools/mcp auth` and choose log out. This doesn't sign you out of Applitools in your browser.
+* To sign in as someone else, log out first, then ask your assistant to "Sign in to Applitools". The page uses the account that's signed in to Applitools in your browser. If it's not the one you want, click **Not you?**.
+
+### Use API keys
+Use API keys when you run the MCP server in CI or another headless environment, where it never starts a sign-in, or for teams your sign-in can't access.
+
 Three keys control what the server can do, set as global environment variables, in a `.env` file in your project, or update the applitools-mcp configuration in your `mcp.json` file:
 
 * APPLITOOLS_API_KEY: Used for test execution (unchanged; this is the key you already use to run Eyes visual tests). See [our documentation](https://applitools.com/docs/eyes/getting-started/retrieve-api-key) on retrieving your execution key.
   * Note: The MCP server will look in additional places for this key. See the `eyes_verify_api_key` tool for details.
-* APPLITOOLS_READ_KEY: A read-only key. Required for all Inspection tools, for all Resolution tools, and for Review tools running in either mode.
-* APPLITOOLS_WRITE_KEY: A write-only key. Required for all Resolution tools and for Review tools running in resolve mode. When it is set, Review defaults to resolve mode; without it, Review defaults to inspect mode.
+* APPLITOOLS_READ_KEY: A read-only key. Without a sign-in, required for all Inspection tools, for all Resolution tools, and for Review tools running in either mode.
+* APPLITOOLS_WRITE_KEY: A write-only key. Without a sign-in, required for all Resolution tools and for Review tools running in resolve mode. With it or with a sign-in, Review defaults to resolve mode; with neither, to inspect mode.
 
 How to get read-only and write-only API keys:
 
@@ -165,7 +215,7 @@ See [our documentation](https://applitools.com/docs/eyes/concepts/applitools-tes
 3. Create or copy a write-only API key associated with your user and team.
 4. Set it via a `.env` file in your project, a global environment variable, or the applitools-mcp configuration in your `mcp.json` file.
 
-Note: `APPLITOOLS_API_KEY` (for test execution) is different from `APPLITOOLS_READ_KEY` and `APPLITOOLS_WRITE_KEY`. The Inspection, Resolution, and Review tools (`eyes_inspect_*, eyes_resolve_*, eyes_review_*`) require these separate read-only and write-only permission keys to query session data, review/inspect, and resolve your tests.
+Note: `APPLITOOLS_API_KEY` (for test execution) is different from `APPLITOOLS_READ_KEY` and `APPLITOOLS_WRITE_KEY`. The Inspection, Resolution, and Review tools (`eyes_inspect_*, eyes_resolve_*, eyes_review_*`) require a sign-in or these separate read-only and write-only permission keys to query session data, review/inspect, and resolve your tests.
 
 Example applitools-mcp mcp.json configuration with all three keys set:
 
@@ -192,7 +242,7 @@ APPLITOOLS_READ_KEY=<your read-only key>
 APPLITOOLS_WRITE_KEY=<your write-only key>
 ```
 
-`APPLITOOLS_READ_KEY` and `APPLITOOLS_WRITE_KEY` set in your project's `.env` take precedence over the same variables in your `mcp.json` configuration. `APPLITOOLS_API_KEY` and `APPLITOOLS_SERVER_URL` set in your `mcp.json` configuration stay in use for the whole session. The server reads only `APPLITOOLS_API_KEY`, `APPLITOOLS_READ_KEY`, `APPLITOOLS_WRITE_KEY` and `APPLITOOLS_SERVER_URL` from a `.env`, taken from the nearest `.env` at or above your project directory that sets any of them.
+Values set in your project's `.env` take precedence over the same variables in your `mcp.json` configuration. The server reads only `APPLITOOLS_API_KEY`, `APPLITOOLS_READ_KEY`, `APPLITOOLS_WRITE_KEY` and `APPLITOOLS_SERVER_URL` from a `.env`, taken from the nearest `.env` at or above your project directory that sets any of them.
 
 Keys are sent only over `https` to `applitools.com` and its subdomains. A server URL or Eyes dashboard URL on any other host is refused.
 
@@ -202,6 +252,9 @@ The server verifies the TLS certificate of every Applitools server it connects t
 ## Available Tools
 
 ### Setup & Configuration
+
+#### eyes_authenticate
+Signs you in to Applitools with your browser, shows who you're signed in as, signs you in again, or logs you out. Returns a sign-in link for you to open; it never opens a browser or asks you to paste a key, token, or password into the chat. See [Sign in with your browser](#sign-in-with-your-browser).
 
 #### eyes_verify_api_key
 Validates your Applitools API key and, if provided, verifies connectivity to a specified Eyes server URL (e.g., non-public cloud).
@@ -238,7 +291,7 @@ Configures the Ultrafast Grid (UFG) for cross-browser and cross-device testing. 
 Supported Eyes SDKs: [Playwright TypeScript/JavaScript Fixtures](https://applitools.com/docs/eyes/playwright)
 
 ### Inspection (read-only)
-Requires `APPLITOOLS_READ_KEY`. These tools query batch, session, step, and DOM data without changing anything. Your assistant typically calls these on your behalf as part of a Review (see below); you can also ask for any of them directly for manual or ad-hoc investigation.
+Requires a sign-in or `APPLITOOLS_READ_KEY`. These tools query batch, session, step, and DOM data without changing anything. Your assistant typically calls these on your behalf as part of a Review (see below); you can also ask for any of them directly for manual or ad-hoc investigation.
 
 Supported Eyes SDKs: All
 
@@ -276,7 +329,7 @@ Returns the match regions currently in effect for a step, combining regions defi
 Returns a DOM node's diff history across prior runs, used as evidence that a change is recurring/dynamic content rather than a one-time real change.
 
 ### Review (orchestration)
-Requires APPLITOOLS_READ_KEY always, and additionally APPLITOOLS_WRITE_KEY when running in resolve mode. This is the primary way to use these tools day-to-day: ask your assistant to review a batch, scenario, session, or step, and it drives the full investigation for you.
+Requires a sign-in, or APPLITOOLS_READ_KEY always and additionally APPLITOOLS_WRITE_KEY when running in resolve mode. This is the primary way to use these tools day-to-day: ask your assistant to review a batch, scenario, session, or step, and it drives the full investigation for you.
 
 Supported Eyes SDKs: All
 
@@ -291,14 +344,14 @@ Summarizes and finalizes the investigation at the given scope, deduplicating eve
 
 Two Review modes:
 
-* inspect (the default when APPLITOOLS_WRITE_KEY is not set): read-only. Produces a summary of what changed with no mutation. Good for a first look, or when you want to see findings before deciding what to do.
-* resolve (the default when APPLITOOLS_WRITE_KEY is set): additionally applies masks for confirmed-dynamic diffs and decides each step's accept/reject/unresolved outcome automatically, as findings come in. Your assistant never has to call the Resolution tools independently to make this happen.
+* inspect (the default when you can't write: no sign-in and no APPLITOOLS_WRITE_KEY): read-only. Produces a summary of what changed with no mutation. Good for a first look, or when you want to see findings before deciding what to do.
+* resolve (the default with a sign-in or APPLITOOLS_WRITE_KEY): additionally applies masks for confirmed-dynamic diffs and decides each step's accept/reject/unresolved outcome automatically, as findings come in. Your assistant never has to call the Resolution tools independently to make this happen.
 
 Either mode can be scoped to a whole batch or narrowed to a single scenario, session, or step. A completed inspect-mode review can later be promoted to resolve mode without redoing the investigation; its cached findings are simply replayed through the resolve-mode decision logic. Saving changes to the baseline, or resetting it, is never part of Review itself; ask separately for `eyes_resolve_save` (or `eyes_resolve_reset`), each of which still requires your explicit approval.
 
 ### Resolution (mutating)
 
-Requires both `APPLITOOLS_READ_KEY` and `APPLITOOLS_WRITE_KEY`. In ordinary use, you generally won't call these directly. Review applies the equivalent decisions automatically as it works through a batch. Reach for these tools directly only for one-off, manual resolution outside of a Review, e.g. accepting a single already-understood step without running a full investigation.
+Requires a sign-in, or both `APPLITOOLS_READ_KEY` and `APPLITOOLS_WRITE_KEY`. In ordinary use, you generally won't call these directly. Review applies the equivalent decisions automatically as it works through a batch. Reach for these tools directly only for one-off, manual resolution outside of a Review, e.g. accepting a single already-understood step without running a full investigation.
 
 Supported Eyes SDKs: All
 
